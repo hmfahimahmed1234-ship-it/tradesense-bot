@@ -321,4 +321,122 @@ select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--bo
       <option value="AUD/USD">AUD/USD (Mon-Fri)</option>
     </select>
     <div class="tf-row">
-      <button class="tf-btn active" data-tf="
+      <button class="tf-btn active" data-tf="1m">1m</button>
+      <button class="tf-btn" data-tf="5m">5m</button>
+      <button class="tf-btn" data-tf="15m">15m</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div id="sigBox" class="sig-box sig-WAIT">
+      <div style="font-size:0.7rem;color:#94a3b8;">80%+ CONFIRMATION ENGINE</div>
+      <div id="sigText" class="sig-main">WAIT ⏸</div>
+      <div class="conf-row">
+        <span style="color:#10b981;">UP: <span id="upPct">0</span>%</span>
+        <span style="color:#ef4444;">DOWN: <span id="dnPct">0</span>%</span>
+      </div>
+      <div id="sigReason" class="sig-sub">অ্যানালাইসিস হচ্ছে...</div>
+    </div>
+    <div class="ind-grid">
+      <div class="ind-item"><span>Support Zone</span><strong id="supVal" style="color:#10b981;">--</strong></div>
+      <div class="ind-item"><span>Resistance Zone</span><strong id="resVal" style="color:#ef4444;">--</strong></div>
+      <div class="ind-item"><span>RSI (14)</span><strong id="rsiVal">--</strong></div>
+      <div class="ind-item"><span>MACD Trend</span><strong id="macdVal">--</strong></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="price-bar">
+      <span>Live Price: <strong id="livePrice" style="color:#38bdf8;">--</strong></span>
+      <span id="updateTime" style="color:#94a3b8;font-size:0.75rem;">--</span>
+    </div>
+    <div id="errBox" class="err hidden"></div>
+    <div class="chart-wrap"><div id="chart"></div></div>
+  </section>
+</main>
+<script>
+let pair="BTC/USDT", tf="1m", chart, series, timer;
+function initChart(){
+  if(chart) return;
+  const el=document.getElementById("chart");
+  chart=LightweightCharts.createChart(el,{layout:{background:{color:"#0e1422"},textColor:"#94a3b8"},grid:{vertLines:{color:"rgba(36,48,74,0.35)"},horzLines:{color:"rgba(36,48,74,0.35)"}},timeScale:{timeVisible:true},width:el.clientWidth,height:el.clientHeight});
+  series=chart.addCandlestickSeries({upColor:"#10b981",downColor:"#ef4444",borderUpColor:"#10b981",borderDownColor:"#ef4444",wickUpColor:"#10b981",wickDownColor:"#ef4444"});
+  new ResizeObserver(()=>chart.applyOptions({width:el.clientWidth,height:el.clientHeight})).observe(el);
+}
+async function loadData(){
+  try{
+    const res=await fetch(`/api/market-data?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}`);
+    const data=await res.json();
+    if(!res.ok) throw new Error(data.error||"Data error");
+    document.getElementById("errBox").classList.add("hidden");
+    initChart();
+    series.setData(data.candles);
+    const last=data.candles[data.candles.length-1];
+    document.getElementById("livePrice").textContent=last.close;
+    document.getElementById("updateTime").textContent=new Date().toLocaleTimeString();
+
+    const a=data.analysis;
+    const box=document.getElementById("sigBox");
+    box.className="sig-box sig-"+a.signal;
+    document.getElementById("sigText").textContent=a.signal==="UP"?"UP (CALL) ▲ "+a.confidence+"%":a.signal==="DOWN"?"DOWN (PUT) ▼ "+a.confidence+"%":"WAIT ⏸";
+    document.getElementById("upPct").textContent=a.up_score;
+    document.getElementById("dnPct").textContent=a.down_score;
+    document.getElementById("sigReason").textContent=a.reasons.join(" • ")||"৮০% কনফার্মেশনের জন্য অপেক্ষা করুন";
+    document.getElementById("supVal").textContent=a.support;
+    document.getElementById("resVal").textContent=a.resistance;
+    document.getElementById("rsiVal").textContent=a.rsi;
+    document.getElementById("macdVal").textContent=a.macd;
+  }catch(e){
+    document.getElementById("errBox").textContent=e.message;
+    document.getElementById("errBox").classList.remove("hidden");
+  }
+}
+function startLoop(){
+  clearInterval(timer);
+  loadData();
+  timer=setInterval(loadData, 3000);
+}
+document.getElementById("pairSelect").addEventListener("change",e=>{pair=e.target.value;startLoop();});
+document.querySelectorAll(".tf-btn").forEach(b=>b.addEventListener("click",()=>{
+  document.querySelectorAll(".tf-btn").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active"); tf=b.dataset.tf; startLoop();
+}));
+startLoop();
+</script>
+</body>
+</html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(HTML_PAGE.encode("utf-8"))
+        elif parsed.path == "/api/market-data":
+            qs = parse_qs(parsed.query)
+            pair = qs.get("pair", ["BTC/USDT"])[0]
+            interval = qs.get("interval", ["1m"])[0]
+            try:
+                candles = get_candles(pair, interval)
+                analysis = analyze_candles(candles)
+                body = json.dumps({"pair": pair, "interval": interval, "candles": candles, "analysis": analysis}).encode("utf-8")
+                self.send_response(200)
+            except Exception as e:
+                body = json.dumps({"error": str(e)}).encode("utf-8")
+                self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8000))
+    print(f"TradeSense AI Pro running on port {port}")
+    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
