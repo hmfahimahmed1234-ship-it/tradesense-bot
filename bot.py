@@ -1,21 +1,34 @@
 import json
-import time
+import math
+import os
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-CRYPTO_PAIRS = {"BTC/USDT": "BTCUSDT", "ETH/USDT": "ETHUSDT"}
-FOREX_PAIRS = {"EUR/USD": "EURUSD=X", "GBP/USD": "GBPUSD=X", "USD/JPY": "JPY=X"}
+CRYPTO_PAIRS = {
+    "BTC/USDT": "BTCUSDT",
+    "ETH/USDT": "ETHUSDT",
+    "BNB/USDT": "BNBUSDT",
+    "SOL/USDT": "SOLUSDT",
+}
+FOREX_PAIRS = {
+    "EUR/USD": "EURUSD=X",
+    "GBP/USD": "GBPUSD=X",
+    "USD/JPY": "JPY=X",
+    "AUD/USD": "AUDUSD=X",
+}
 
 
-def calc_ema(values, period):
+def calc_ema_series(values, period):
     if len(values) < period:
-        return None
+        return []
     k = 2 / (period + 1)
     ema = sum(values[:period]) / period
+    series = [ema]
     for v in values[period:]:
         ema = v * k + ema * (1 - k)
-    return ema
+        series.append(ema)
+    return series
 
 
 def calc_rsi(closes, period=14):
@@ -37,59 +50,168 @@ def calc_rsi(closes, period=14):
     return round(100 - (100 / (1 + rs)), 2)
 
 
+def calc_macd(closes):
+    if len(closes) < 35:
+        return None, None, None
+    ema12 = calc_ema_series(closes, 12)
+    ema26 = calc_ema_series(closes, 26)
+    offset = len(ema12) - len(ema26)
+    macd_line = [ema12[i + offset] - ema26[i] for i in range(len(ema26))]
+    signal_line = calc_ema_series(macd_line, 9)
+    if not signal_line:
+        return None, None, None
+    m_val = macd_line[-1]
+    s_val = signal_line[-1]
+    return m_val, s_val, m_val - s_val
+
+
+def calc_bollinger(closes, period=20, mult=2.0):
+    if len(closes) < period:
+        return None, None, None
+    window = closes[-period:]
+    mid = sum(window) / period
+    variance = sum((x - mid) ** 2 for x in window) / period
+    std = math.sqrt(variance)
+    return mid + mult * std, mid, mid - mult * std
+
+
+def calc_support_resistance(candles, lookback=60):
+    recent = candles[-lookback:] if len(candles) >= lookback else candles
+    highs = [c["high"] for c in recent]
+    lows = [c["low"] for c in recent]
+    resistance = max(highs)
+    support = min(lows)
+    return round(support, 5), round(resistance, 5)
+
+
 def analyze_candles(candles):
     closes = [c["close"] for c in candles]
-    rsi = calc_rsi(closes, 14)
-    ema9 = calc_ema(closes, 9)
-    ema21 = calc_ema(closes, 21)
     last = candles[-1]
     prev = candles[-2]
+    price = last["close"]
 
-    score = 0
+    ema9_s = calc_ema_series(closes, 9)
+    ema21_s = calc_ema_series(closes, 21)
+    ema50_s = calc_ema_series(closes, 50)
+    ema9 = ema9_s[-1] if ema9_s else None
+    ema21 = ema21_s[-1] if ema21_s else None
+    ema50 = ema50_s[-1] if ema50_s else None
+
+    rsi = calc_rsi(closes, 14)
+    macd_val, macd_sig, macd_hist = calc_macd(closes)
+    bb_up, bb_mid, bb_low = calc_bollinger(closes, 20, 2.0)
+    support, resistance = calc_support_resistance(candles, 60)
+
+    up_score = 0
+    down_score = 0
     reasons = []
 
-    if ema9 and ema21:
-        if ema9 > ema21:
-            score += 1
-            reasons.append("EMA9 > EMA21 (Uptrend)")
+    # 1. EMA Trend (20 pts)
+    if ema9 and ema21 and ema50:
+        if ema9 > ema21 > ema50:
+            up_score += 20
+            reasons.append("Strong Uptrend (EMA 9>21>50)")
+        elif ema9 < ema21 < ema50:
+            down_score += 20
+            reasons.append("Strong Downtrend (EMA 9<21<50)")
+        elif ema9 > ema21:
+            up_score += 12
+            reasons.append("Mild Uptrend (EMA 9>21)")
         elif ema9 < ema21:
-            score -= 1
-            reasons.append("EMA9 < EMA21 (Downtrend)")
+            down_score += 12
+            reasons.append("Mild Downtrend (EMA 9<21)")
 
+    # 2. Support & Resistance Zone (20 pts)
+    rng = resistance - support
+    if rng > 0:
+        pos = (price - support) / rng
+        if pos <= 0.18:
+            up_score += 20
+            reasons.append(f"At Support Zone ({support})")
+        elif pos >= 0.82:
+            down_score += 20
+            reasons.append(f"At Resistance Zone ({resistance})")
+        elif 0.50 < pos < 0.82:
+            up_score += 8
+        elif 0.18 < pos < 0.50:
+            down_score += 8
+
+    # 3. RSI 14 (20 pts)
     if rsi is not None:
-        if rsi < 35:
-            score += 1
-            reasons.append(f"RSI {rsi} (Oversold / Reversal Up)")
-        elif rsi > 65:
-            score -= 1
-            reasons.append(f"RSI {rsi} (Overbought / Reversal Down)")
-        elif 52 <= rsi <= 65:
-            score += 1
-            reasons.append(f"RSI {rsi} (Bullish Momentum)")
-        elif 35 <= rsi <= 48:
-            score -= 1
-            reasons.append(f"RSI {rsi} (Bearish Momentum)")
+        if rsi <= 32:
+            up_score += 20
+            reasons.append(f"RSI {rsi} (Oversold Bounce)")
+        elif rsi >= 68:
+            down_score += 20
+            reasons.append(f"RSI {rsi} (Overbought Drop)")
+        elif 52 <= rsi < 68:
+            up_score += 14
+            reasons.append(f"RSI {rsi} (Bullish Power)")
+        elif 32 < rsi <= 48:
+            down_score += 14
+            reasons.append(f"RSI {rsi} (Bearish Power)")
 
-    if last["close"] > last["open"] and last["close"] > prev["close"]:
-        score += 1
-        reasons.append("Strong Green Candle")
-    elif last["close"] < last["open"] and last["close"] < prev["close"]:
-        score -= 1
-        reasons.append("Strong Red Candle")
+    # 4. Bollinger Bands (15 pts)
+    if bb_up and bb_mid and bb_low:
+        if price <= bb_low:
+            up_score += 15
+            reasons.append("Touched Lower BB (Reversal Up)")
+        elif price >= bb_up:
+            down_score += 15
+            reasons.append("Touched Upper BB (Reversal Down)")
+        elif price > bb_mid:
+            up_score += 10
+        elif price < bb_mid:
+            down_score += 10
 
-    if score >= 2:
+    # 5. MACD (15 pts)
+    if macd_hist is not None:
+        if macd_val > macd_sig and macd_hist > 0:
+            up_score += 15
+            reasons.append("MACD Bullish Cross")
+        elif macd_val < macd_sig and macd_hist < 0:
+            down_score += 15
+            reasons.append("MACD Bearish Cross")
+
+    # 6. Candle Pattern / Price Action (10 pts)
+    body = abs(last["close"] - last["open"])
+    prev_body = abs(prev["close"] - prev["open"])
+    if last["close"] > last["open"]:
+        if prev["close"] < prev["open"] and body > prev_body:
+            up_score += 10
+            reasons.append("Bullish Engulfing Candle")
+        elif last["close"] > prev["close"]:
+            up_score += 8
+    elif last["close"] < last["open"]:
+        if prev["close"] > prev["open"] and body > prev_body:
+            down_score += 10
+            reasons.append("Bearish Engulfing Candle")
+        elif last["close"] < prev["close"]:
+            down_score += 8
+
+    up_score = min(up_score, 100)
+    down_score = min(down_score, 100)
+
+    if up_score >= 80 and up_score > down_score:
         signal = "UP"
-    elif score <= -2:
+        confidence = up_score
+    elif down_score >= 80 and down_score > up_score:
         signal = "DOWN"
+        confidence = down_score
     else:
         signal = "WAIT"
+        confidence = max(up_score, down_score)
 
     return {
         "signal": signal,
+        "confidence": confidence,
+        "up_score": up_score,
+        "down_score": down_score,
         "rsi": rsi if rsi is not None else "--",
-        "ema9": round(ema9, 5) if ema9 else "--",
-        "ema21": round(ema21, 5) if ema21 else "--",
-        "reasons": reasons,
+        "support": support,
+        "resistance": resistance,
+        "macd": "Bullish" if (macd_hist and macd_hist > 0) else "Bearish" if (macd_hist and macd_hist < 0) else "Neutral",
+        "reasons": reasons[:4],
     }
 
 
@@ -105,7 +227,16 @@ def get_candles(pair, interval):
         for base in ("https://api.binance.com", "https://data-api.binance.vision"):
             try:
                 raw = fetch_json(f"{base}/api/v3/klines?symbol={sym}&interval={interval}&limit=100")
-                return [{"time": int(x[0]) // 1000, "open": float(x[1]), "high": float(x[2]), "low": float(x[3]), "close": float(x[4])} for x in raw]
+                return [
+                    {
+                        "time": int(x[0]) // 1000,
+                        "open": float(x[1]),
+                        "high": float(x[2]),
+                        "low": float(x[3]),
+                        "close": float(x[4]),
+                    }
+                    for x in raw
+                ]
             except Exception:
                 continue
         raise RuntimeError("Binance Spot data unavailable.")
@@ -120,8 +251,16 @@ def get_candles(pair, interval):
         for i in range(len(ts)):
             o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
             if None not in (o, h, l, c) and h >= l:
-                candles.append({"time": int(ts[i]), "open": round(o, 5), "high": round(h, 5), "low": round(l, 5), "close": round(c, 5)})
-        if len(candles) < 25:
+                candles.append(
+                    {
+                        "time": int(ts[i]),
+                        "open": round(o, 5),
+                        "high": round(h, 5),
+                        "low": round(l, 5),
+                        "close": round(c, 5),
+                    }
+                )
+        if len(candles) < 35:
             raise RuntimeError("Forex market closed (Weekend). Try BTC/USDT or ETH/USDT.")
         return candles[-100:]
     raise RuntimeError("Unsupported pair.")
@@ -131,162 +270,55 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="bn">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TradeSense AI — Live Signal Bot</title>
+<title>TradeSense AI Pro — 80%+ Signal Bot</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
 <style>
 :root{--bg:#0b0f19;--card:#131a2a;--elev:#1b2438;--border:#24304a;--text:#f1f5f9;--muted:#94a3b8;--accent:#3b82f6;--up:#10b981;--down:#ef4444;--wait:#f59e0b;}
 *{box-sizing:border-box;margin:0;padding:0;}
-body{font-family:sans-serif;background:var(--bg);color:var(--text);padding-bottom:24px;}
-.header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--border);}
-.brand{font-weight:700;font-size:1.1rem;}.brand span{color:#38bdf8;}
+body{font-family:sans-serif;background:var(--bg);color:var(--text);padding-bottom:20px;}
+.header{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:var(--card);border-bottom:1px solid var(--border);}
+.brand{font-weight:700;font-size:1.05rem;}.brand span{color:#38bdf8;}
 .live-dot{font-size:0.75rem;color:var(--up);font-weight:700;}
-.container{max-width:960px;margin:0 auto;padding:12px;display:flex;flex-direction:column;gap:12px;}
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;}
-.controls{display:flex;flex-wrap:wrap;gap:10px;}
-select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--border);padding:10px;border-radius:8px;font-weight:700;font-size:0.95rem;}
+.container{max-width:960px;margin:0 auto;padding:10px;display:flex;flex-direction:column;gap:10px;}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px;}
+.controls{display:flex;flex-wrap:wrap;gap:8px;}
+select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--border);padding:9px;border-radius:8px;font-weight:700;font-size:0.9rem;}
 .tf-row{display:flex;gap:6px;flex:1;}
-.tf-btn{flex:1;padding:10px;background:var(--elev);color:var(--muted);border:1px solid var(--border);border-radius:8px;font-weight:700;cursor:pointer;}
+.tf-btn{flex:1;padding:9px;background:var(--elev);color:var(--muted);border:1px solid var(--border);border-radius:8px;font-weight:700;cursor:pointer;}
 .tf-btn.active{background:var(--accent);color:#fff;border-color:var(--accent);}
-.sig-box{text-align:center;padding:18px;border-radius:10px;border:2px solid var(--border);transition:0.2s;}
-.sig-UP{background:rgba(16,185,129,0.15);border-color:var(--up);color:var(--up);}
-.sig-DOWN{background:rgba(239,68,68,0.15);border-color:var(--down);color:var(--down);}
-.sig-WAIT{background:rgba(245,158,11,0.15);border-color:var(--wait);color:var(--wait);}
-.sig-main{font-size:2rem;font-weight:900;letter-spacing:1px;}
-.sig-sub{font-size:0.82rem;color:var(--text);margin-top:6px;}
-.ind-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;text-align:center;}
-.ind-item{background:var(--elev);padding:8px;border-radius:8px;font-size:0.8rem;}
-.ind-item span{display:block;color:var(--muted);font-size:0.7rem;}
-.price-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:0.9rem;}
-.chart-wrap{position:relative;height:280px;background:#0e1422;border-radius:10px;overflow:hidden;}
+.sig-box{text-align:center;padding:14px;border-radius:10px;border:2px solid var(--border);}
+.sig-UP{background:rgba(16,185,129,0.16);border-color:var(--up);color:var(--up);}
+.sig-DOWN{background:rgba(239,68,68,0.16);border-color:var(--down);color:var(--down);}
+.sig-WAIT{background:rgba(245,158,11,0.14);border-color:var(--wait);color:var(--wait);}
+.sig-main{font-size:1.8rem;font-weight:900;letter-spacing:0.5px;}
+.conf-row{display:flex;justify-content:center;gap:14px;margin-top:6px;font-size:0.82rem;font-weight:700;}
+.sig-sub{font-size:0.78rem;color:var(--text);margin-top:6px;line-height:1.4;}
+.ind-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px;text-align:center;}
+.ind-item{background:var(--elev);padding:8px;border-radius:8px;font-size:0.82rem;}
+.ind-item span{display:block;color:var(--muted);font-size:0.7rem;margin-bottom:2px;}
+.price-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:0.88rem;}
+.chart-wrap{position:relative;height:240px;background:#0e1422;border-radius:10px;overflow:hidden;}
 #chart{width:100%;height:100%;}
-.err{color:var(--down);text-align:center;padding:10px;font-size:0.85rem;}
+.err{color:var(--down);text-align:center;padding:8px;font-size:0.82rem;}
 .hidden{display:none!important;}
 </style>
 </head>
 <body>
 <header class="header">
-  <div class="brand">TradeSense <span>AI</span></div>
-  <div class="live-dot" id="liveStatus">● LIVE (3s)</div>
+  <div class="brand">TradeSense <span>AI Pro</span></div>
+  <div class="live-dot">● LIVE 80%+ MODE</div>
 </header>
 <main class="container">
   <section class="card controls">
     <select id="pairSelect">
       <option value="BTC/USDT">BTC/USDT (24/7 Live)</option>
       <option value="ETH/USDT">ETH/USDT (24/7 Live)</option>
+      <option value="BNB/USDT">BNB/USDT (24/7 Live)</option>
+      <option value="SOL/USDT">SOL/USDT (24/7 Live)</option>
       <option value="EUR/USD">EUR/USD (Mon-Fri)</option>
       <option value="GBP/USD">GBP/USD (Mon-Fri)</option>
       <option value="USD/JPY">USD/JPY (Mon-Fri)</option>
+      <option value="AUD/USD">AUD/USD (Mon-Fri)</option>
     </select>
     <div class="tf-row">
-      <button class="tf-btn active" data-tf="1m">1m</button>
-      <button class="tf-btn" data-tf="5m">5m</button>
-      <button class="tf-btn" data-tf="15m">15m</button>
-    </div>
-  </section>
-
-  <section class="card">
-    <div id="sigBox" class="sig-box sig-WAIT">
-      <div style="font-size:0.72rem;color:#94a3b8;">LIVE SIGNAL</div>
-      <div id="sigText" class="sig-main">WAIT</div>
-      <div id="sigReason" class="sig-sub">অ্যানালাইসিস হচ্ছে...</div>
-    </div>
-    <div class="ind-grid">
-      <div class="ind-item"><span>RSI (14)</span><strong id="rsiVal">--</strong></div>
-      <div class="ind-item"><span>EMA (9)</span><strong id="ema9Val">--</strong></div>
-      <div class="ind-item"><span>EMA (21)</span><strong id="ema21Val">--</strong></div>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="price-bar">
-      <span>Live Price: <strong id="livePrice" style="color:#38bdf8;">--</strong></span>
-      <span id="updateTime" style="color:#94a3b8;font-size:0.78rem;">--</span>
-    </div>
-    <div id="errBox" class="err hidden"></div>
-    <div class="chart-wrap"><div id="chart"></div></div>
-  </section>
-</main>
-<script>
-let pair="BTC/USDT", tf="1m", chart, series, timer;
-function initChart(){
-  if(chart) return;
-  const el=document.getElementById("chart");
-  chart=LightweightCharts.createChart(el,{layout:{background:{color:"#0e1422"},textColor:"#94a3b8"},grid:{vertLines:{color:"rgba(36,48,74,0.35)"},horzLines:{color:"rgba(36,48,74,0.35)"}},timeScale:{timeVisible:true},width:el.clientWidth,height:el.clientHeight});
-  series=chart.addCandlestickSeries({upColor:"#10b981",downColor:"#ef4444",borderUpColor:"#10b981",borderDownColor:"#ef4444",wickUpColor:"#10b981",wickDownColor:"#ef4444"});
-  new ResizeObserver(()=>chart.applyOptions({width:el.clientWidth,height:el.clientHeight})).observe(el);
-}
-async function loadData(){
-  try{
-    const res=await fetch(`/api/market-data?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}`);
-    const data=await res.json();
-    if(!res.ok) throw new Error(data.error||"Data error");
-    document.getElementById("errBox").classList.add("hidden");
-    initChart();
-    series.setData(data.candles);
-    const last=data.candles[data.candles.length-1];
-    document.getElementById("livePrice").textContent=last.close;
-    document.getElementById("updateTime").textContent=new Date().toLocaleTimeString();
-
-    const a=data.analysis;
-    const box=document.getElementById("sigBox");
-    box.className="sig-box sig-"+a.signal;
-    document.getElementById("sigText").textContent=a.signal==="UP"?"UP (CALL) ▲":a.signal==="DOWN"?"DOWN (PUT) ▼":"WAIT ⏸";
-    document.getElementById("sigReason").textContent=a.reasons.join(" • ")||"মার্কেট নিরপেক্ষ";
-    document.getElementById("rsiVal").textContent=a.rsi;
-    document.getElementById("ema9Val").textContent=a.ema9;
-    document.getElementById("ema21Val").textContent=a.ema21;
-  }catch(e){
-    document.getElementById("errBox").textContent=e.message;
-    document.getElementById("errBox").classList.remove("hidden");
-  }
-}
-function startLoop(){
-  clearInterval(timer);
-  loadData();
-  timer=setInterval(loadData, 3000);
-}
-document.getElementById("pairSelect").addEventListener("change",e=>{pair=e.target.value;startLoop();});
-document.querySelectorAll(".tf-btn").forEach(b=>b.addEventListener("click",()=>{
-  document.querySelectorAll(".tf-btn").forEach(x=>x.classList.remove("active"));
-  b.classList.add("active"); tf=b.dataset.tf; startLoop();
-}));
-startLoop();
-</script>
-</body>
-</html>"""
-
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path == "/":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(HTML_PAGE.encode("utf-8"))
-        elif parsed.path == "/api/market-data":
-            qs = parse_qs(parsed.query)
-            pair = qs.get("pair", ["BTC/USDT"])[0]
-            interval = qs.get("interval", ["1m"])[0]
-            try:
-                candles = get_candles(pair, interval)
-                analysis = analyze_candles(candles)
-                body = json.dumps({"pair": pair, "interval": interval, "candles": candles, "analysis": analysis}).encode("utf-8")
-                self.send_response(200)
-            except Exception as e:
-                body = json.dumps({"error": str(e)}).encode("utf-8")
-                self.send_response(503)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-
-if __name__ == "__main__":
-    import os
-    port = int(os.environ.get("PORT", 8000))
-    print(f"TradeSense AI Live Signal Bot running on port {port}")
-    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+      <button class="tf-btn active" data-tf="
