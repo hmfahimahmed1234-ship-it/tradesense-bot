@@ -10,12 +10,22 @@ CRYPTO_PAIRS = {
     "ETH/USDT": "ETHUSDT",
     "BNB/USDT": "BNBUSDT",
     "SOL/USDT": "SOLUSDT",
+    "XRP/USDT": "XRPUSDT",
+    "DOGE/USDT": "DOGEUSDT",
+    "LTC/USDT": "LTCUSDT",
+    "TRX/USDT": "TRXUSDT",
 }
 FOREX_PAIRS = {
+    "XAU/USD (Gold)": "GC=F",
     "EUR/USD": "EURUSD=X",
     "GBP/USD": "GBPUSD=X",
     "USD/JPY": "JPY=X",
     "AUD/USD": "AUDUSD=X",
+    "USD/CAD": "CAD=X",
+    "EUR/GBP": "EURGBP=X",
+    "EUR/JPY": "EURJPY=X",
+    "GBP/JPY": "GBPJPY=X",
+    "USD/CHF": "CHF=X",
 }
 
 
@@ -315,10 +325,20 @@ select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--bo
       <option value="ETH/USDT">ETH/USDT (24/7 Live)</option>
       <option value="BNB/USDT">BNB/USDT (24/7 Live)</option>
       <option value="SOL/USDT">SOL/USDT (24/7 Live)</option>
+      <option value="XRP/USDT">XRP/USDT (24/7 Live)</option>
+      <option value="DOGE/USDT">DOGE/USDT (24/7 Live)</option>
+      <option value="LTC/USDT">LTC/USDT (24/7 Live)</option>
+      <option value="TRX/USDT">TRX/USDT (24/7 Live)</option>
+      <option value="XAU/USD (Gold)">XAU/USD — Gold (Mon-Fri)</option>
       <option value="EUR/USD">EUR/USD (Mon-Fri)</option>
       <option value="GBP/USD">GBP/USD (Mon-Fri)</option>
       <option value="USD/JPY">USD/JPY (Mon-Fri)</option>
       <option value="AUD/USD">AUD/USD (Mon-Fri)</option>
+      <option value="USD/CAD">USD/CAD (Mon-Fri)</option>
+      <option value="EUR/GBP">EUR/GBP (Mon-Fri)</option>
+      <option value="EUR/JPY">EUR/JPY (Mon-Fri)</option>
+      <option value="GBP/JPY">GBP/JPY (Mon-Fri)</option>
+      <option value="USD/CHF">USD/CHF (Mon-Fri)</option>
     </select>
     <div class="tf-row">
       <button class="tf-btn active" data-tf="1m">1m</button>
