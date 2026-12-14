@@ -217,14 +217,21 @@ def analyze_candles(candles, htf_trend="NEUTRAL"):
         elif last["close"] < prev["close"]:
             down_score += 8
     # 7. Multi-Timeframe (MTF) Trend Filter
-    if htf_trend == "UP":
-        up_score += 10
-        down_score = max(0, down_score - 15)
-        reasons.insert(0, "Big Trend: UP ✓")
-    elif htf_trend == "DOWN":
-        down_score += 10
-        up_score = max(0, up_score - 15)
-        reasons.insert(0, "Big Trend: DOWN ✓")
+    # 7. Multi-Timeframe (MTF) Smart Confirmation Filter
+    if up_score > down_score and up_score >= 60:
+        if htf_trend == "UP":
+            up_score += 5
+            reasons.append("5m Supports UP ✓")
+        elif htf_trend == "DOWN":
+            up_score = max(0, up_score - 10)
+            reasons.append("5m Opposes UP (Caution)")
+    elif down_score > up_score and down_score >= 60:
+        if htf_trend == "DOWN":
+            down_score += 5
+            reasons.append("5m Supports DOWN ✓")
+        elif htf_trend == "UP":
+            down_score = max(0, down_score - 10)
+            reasons.append("5m Opposes DOWN (Caution)")
     up_score = min(up_score, 100)
     down_score = min(down_score, 100)
 
