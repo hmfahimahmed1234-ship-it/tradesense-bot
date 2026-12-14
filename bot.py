@@ -53,22 +53,29 @@ MAX_HISTORY = 50
 # ==============================================================================
 def fetch_json(url, timeout=8, retries=2):
     last_err = None
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     for _ in range(retries + 1):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "TradeSensePro/2.0"})
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as e:
             last_err = e
-            time.sleep(0.35)
+            if "429" in str(e):
+                break
+            time.sleep(0.4)
     raise RuntimeError(f"API fetch failed: {last_err}")
+                
 
 
 def get_candles(pair, interval, limit=160):
     now = time.time()
     now_int = int(now)
     tf_sec = VALID_TIMEFRAMES.get(interval, 3600 if interval == "1h" else 14400)
-    cache_ttl = 4 if interval == "1m" else 15 if interval == "5m" else 45
+    if pair in FOREX_PAIRS:
+        cache_ttl = 25 if interval == "1m" else 60 if interval == "5m" else 180
+    else:
+        cache_ttl = 6 if interval == "1m" else 20 if interval == "5m" else 60
     cache_key = f"{pair}_{interval}_{limit}"
     cached = CANDLE_CACHE.get(cache_key)
     if cached and (now - cached["ts"] < cache_ttl):
@@ -1165,7 +1172,7 @@ document.getElementById("refBtn").addEventListener("click",async()=>{
   const b=document.getElementById("refBtn"); b.textContent="⏳"; await loadData(); b.textContent="🔄";
 });
 
-function startLoop(){ clearInterval(timer); loadData(); timer=setInterval(loadData, 5000); }
+function startLoop(){ clearInterval(timer); loadData(); timer=setInterval(loadData, 10000); }
 startLoop();
 </script>
 </body>
