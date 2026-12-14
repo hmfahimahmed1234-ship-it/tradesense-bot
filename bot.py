@@ -66,6 +66,8 @@ def fetch_json(url, timeout=8, retries=2):
 
 def get_candles(pair, interval, limit=160):
     now = time.time()
+    now_int = int(now)
+    tf_sec = VALID_TIMEFRAMES.get(interval, 3600 if interval == "1h" else 14400)
     cache_ttl = 4 if interval == "1m" else 15 if interval == "5m" else 45
     cache_key = f"{pair}_{interval}_{limit}"
     cached = CANDLE_CACHE.get(cache_key)
@@ -77,22 +79,33 @@ def get_candles(pair, interval, limit=160):
         for base in ("https://api.binance.com", "https://data-api.binance.vision"):
             try:
                 raw = fetch_json(f"{base}/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}")
-                candles = [
-                    {
-                        "time": int(x[0]) // 1000,
-                        "open": float(x[1]),
-                        "high": float(x[2]),
-                        "low": float(x[3]),
-                        "close": float(x[4]),
-                        "volume": float(x[5]),
-                    }
-                    for x in raw
-                    if float(x[2]) >= float(x[3])
-                ]
+                candles = []
+                for x in raw:
+                    o, h, l, c, v = float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])
+                    if h >= l and h >= max(o, c) and l <= min(o, c):
+                        open_t = int(x[0]) // 1000
+                        close_t = int(x[6]) // 1000
+                        candles.append({
+                            "time": open_t,
+                            "open_time": open_t,
+                            "close_time": close_t,
+                            "is_closed": close_t <= now_int,
+                            "open": o,
+                            "high": h,
+                            "low": l,
+                            "close": c,
+                            "volume": v,
+                        })
+                if not candles:
+                    continue
+                age = max(0, now_int - candles[-1]["open_time"])
                 meta = {
                     "source": "Binance Spot API",
                     "has_real_volume": True,
                     "asset_type": "Crypto Spot",
+                    "is_delayed": False,
+                    "data_age_sec": age,
+                    "is_stale": age > (tf_sec * 2 + 30),
                 }
                 CANDLE_CACHE[cache_key] = {"ts": now, "candles": candles, "meta": meta}
                 return candles, meta
@@ -115,47 +128,64 @@ def get_candles(pair, interval, limit=160):
         q = res.get("indicators", {}).get("quote", [{}])[0]
         vols = q.get("volume", [])
         raw_candles = []
+        base_sec = 3600 if yh_int == "60m" else tf_sec
         for i in range(len(ts)):
             o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
             v = float(vols[i]) if i < len(vols) and vols[i] is not None else 0.0
-            if None not in (o, h, l, c) and h >= l:
-                raw_candles.append(
-                    {
-                        "time": int(ts[i]),
-                        "open": round(float(o), 5),
-                        "high": round(float(h), 5),
-                        "low": round(float(l), 5),
-                        "close": round(float(c), 5),
+            if None not in (o, h, l, c):
+                o, h, l, c = round(float(o), 5), round(float(h), 5), round(float(l), 5), round(float(c), 5)
+                if h >= l and h >= max(o, c) and l <= min(o, c):
+                    open_t = int(ts[i])
+                    close_t = open_t + base_sec - 1
+                    raw_candles.append({
+                        "time": open_t,
+                        "open_time": open_t,
+                        "close_time": close_t,
+                        "is_closed": close_t <= now_int,
+                        "open": o,
+                        "high": h,
+                        "low": l,
+                        "close": c,
                         "volume": v,
-                    }
-                )
-        # Aggregate 60m into 4h if requested
+                    })
+
+        # Align 4H candles strictly to UTC 4-hour boundaries (00, 04, 08, 12, 16, 20)
         if interval == "4h":
+            buckets = {}
+            for rc in raw_candles:
+                b_start = (rc["open_time"] // 14400) * 14400
+                buckets.setdefault(b_start, []).append(rc)
             agg = []
-            for i in range(0, len(raw_candles), 4):
-                chunk = raw_candles[i : i + 4]
-                if chunk:
-                    agg.append(
-                        {
-                            "time": chunk[0]["time"],
-                            "open": chunk[0]["open"],
-                            "high": max(x["high"] for x in chunk),
-                            "low": min(x["low"] for x in chunk),
-                            "close": chunk[-1]["close"],
-                            "volume": sum(x["volume"] for x in chunk),
-                        }
-                    )
+            for b_start in sorted(buckets.keys()):
+                chunk = buckets[b_start]
+                b_close = b_start + 14400 - 1
+                if len(chunk) == 4 or b_close <= now_int:
+                    agg.append({
+                        "time": b_start,
+                        "open_time": b_start,
+                        "close_time": b_close,
+                        "is_closed": b_close <= now_int,
+                        "open": chunk[0]["open"],
+                        "high": max(x["high"] for x in chunk),
+                        "low": min(x["low"] for x in chunk),
+                        "close": chunk[-1]["close"],
+                        "volume": sum(x["volume"] for x in chunk),
+                    })
             raw_candles = agg
 
         if len(raw_candles) < 35:
             raise RuntimeError("Insufficient Forex/Gold candles (Market may be closed).")
         is_gold = ticker == "GC=F"
+        age = max(0, now_int - raw_candles[-1]["open_time"])
         meta = {
-            "source": "Yahoo Finance (Gold Futures GC=F — Not Spot XAU/USD)"
+            "source": "Yahoo Finance (Gold Futures GC=F — Potentially Delayed)"
             if is_gold
-            else "Yahoo Finance (Indicative Forex)",
+            else "Yahoo Finance (Indicative Forex — Potentially Delayed)",
             "has_real_volume": is_gold and any(c["volume"] > 0 for c in raw_candles[-10:]),
             "asset_type": "Futures" if is_gold else "Forex",
+            "is_delayed": True,
+            "data_age_sec": age,
+            "is_stale": age > (tf_sec * 3 + 120),
         }
         candles = raw_candles[-limit:]
         CANDLE_CACHE[cache_key] = {"ts": now, "candles": candles, "meta": meta}
@@ -686,7 +716,8 @@ def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, 
         "mtf_agreement": mtf_agreement,
         "reasons": (blockers[:2] + reasons)[:5],
         "warnings": warnings[:4],
-        "closed_candle_time": closed_candles[-1]["time"],
+        "closed_candle_open_time": closed_candles[-1].get("open_time", closed_candles[-1]["time"]),
+        "closed_candle_time": closed_candles[-1].get("close_time", closed_candles[-1]["time"]),
         "closed_candle_price": price,
     }
 
@@ -1175,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 candles, meta = get_candles(pair, interval, limit=120)
                 live_price = candles[-1]["close"]
-                closed = candles[:-1]
+                closed = [c for c in candles if c.get("is_closed")] or candles[:-1]
 
                 # Multi-Timeframe (Completed candles only)
                 tf_s, tf_m, tf_h = MTF_MAP[interval]
