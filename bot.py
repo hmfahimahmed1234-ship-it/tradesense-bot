@@ -255,6 +255,23 @@ def analyze_candles(candles, htf_trend="NEUTRAL"):
         elif all(c["close"] < c["open"] for c in last4):
             down_score = max(0, down_score - 15)
             reasons.append("4 Red Candles (Pullback Risk)")
+    # 6d. Volume Confirmation Filter (Step 3)
+    if len(candles) >= 12:
+        prev_vols = [c.get("volume", 0.0) for c in candles[-11:-1]]
+        avg_vol = sum(prev_vols) / len(prev_vols)
+        curr_vol = last.get("volume", 0.0)
+        if avg_vol > 0:
+            if curr_vol >= avg_vol * 1.3:
+                if last["close"] > last["open"]:
+                    up_score += 10
+                    reasons.append("High Buy Volume ▲")
+                elif last["close"] < last["open"]:
+                    down_score += 10
+                    reasons.append("High Sell Volume ▼")
+            elif curr_vol < avg_vol * 0.5:
+                up_score = max(0, up_score - 8)
+                down_score = max(0, down_score - 8)
+                reasons.append("Low Volume (Weak Move)")        
     # 7. Multi-Timeframe (MTF) Trend Filter
     # 7. Multi-Timeframe (MTF) Smart Confirmation Filter
     if up_score > down_score and up_score >= 60:
@@ -316,6 +333,7 @@ def get_candles(pair, interval):
                         "high": float(x[2]),
                         "low": float(x[3]),
                         "close": float(x[4]),
+                        "volume": float(x[5]),
                     }
                     for x in raw
                 ]
@@ -329,9 +347,11 @@ def get_candles(pair, interval):
         res = data["chart"]["result"][0]
         ts = res.get("timestamp", [])
         q = res["indicators"]["quote"][0]
+        vols = q.get("volume", [])
         candles = []
         for i in range(len(ts)):
             o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
+            v = float(vols[i]) if i < len(vols) and vols[i] is not None else 0.0
             if None not in (o, h, l, c) and h >= l:
                 candles.append(
                     {
@@ -340,8 +360,9 @@ def get_candles(pair, interval):
                         "high": round(h, 5),
                         "low": round(l, 5),
                         "close": round(c, 5),
+                        "volume": v,
                     }
-                )
+        )
         if len(candles) < 35:
             raise RuntimeError("Forex market closed (Weekend). Try BTC/USDT or ETH/USDT.")
         return candles[-100:]
