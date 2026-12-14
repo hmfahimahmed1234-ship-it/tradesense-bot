@@ -1,12 +1,15 @@
 import json
 import math
-import time
-from datetime import datetime, timezone
 import os
+import time
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
+# ==============================================================================
+# CONFIGURATION & DATA SOURCES
+# ==============================================================================
 CRYPTO_PAIRS = {
     "BTC/USDT": "BTCUSDT",
     "ETH/USDT": "ETHUSDT",
@@ -17,8 +20,9 @@ CRYPTO_PAIRS = {
     "LTC/USDT": "LTCUSDT",
     "TRX/USDT": "TRXUSDT",
 }
+
 FOREX_PAIRS = {
-    "XAU/USD (Gold)": "GC=F",
+    "GC=F (Gold Futures)": "GC=F",
     "EUR/USD": "EURUSD=X",
     "GBP/USD": "GBPUSD=X",
     "USD/JPY": "JPY=X",
@@ -30,353 +34,50 @@ FOREX_PAIRS = {
     "USD/CHF": "CHF=X",
 }
 
+VALID_TIMEFRAMES = {"1m": 60, "5m": 300, "15m": 900}
+VALID_EXPIRIES = {"1m": 1, "2m": 2, "3m": 3, "5m": 5}
+MTF_MAP = {
+    "1m": ("1m", "5m", "15m"),
+    "5m": ("5m", "15m", "1h"),
+    "15m": ("15m", "1h", "4h"),
+}
 
-def calc_ema_series(values, period):
-    if len(values) < period:
-        return []
-    k = 2 / (period + 1)
-    ema = sum(values[:period]) / period
-    series = [ema]
-    for v in values[period:]:
-        ema = v * k + ema * (1 - k)
-        series.append(ema)
-    return series
-
-
-def calc_rsi(closes, period=14):
-    if len(closes) <= period:
-        return None
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return round(100 - (100 / (1 + rs)), 2)
+CANDLE_CACHE = {}
+NEWS_CACHE = {"ts": 0, "data": [], "ok": False, "error": "Not fetched yet"}
+SIGNAL_HISTORY = []
+MAX_HISTORY = 50
 
 
-def calc_macd(closes):
-    if len(closes) < 35:
-        return None, None, None
-    ema12 = calc_ema_series(closes, 12)
-    ema26 = calc_ema_series(closes, 26)
-    offset = len(ema12) - len(ema26)
-    macd_line = [ema12[i + offset] - ema26[i] for i in range(len(ema26))]
-    signal_line = calc_ema_series(macd_line, 9)
-    if not signal_line:
-        return None, None, None
-    m_val = macd_line[-1]
-    s_val = signal_line[-1]
-    return m_val, s_val, m_val - s_val
-
-
-def calc_bollinger(closes, period=20, mult=2.0):
-    if len(closes) < period:
-        return None, None, None
-    window = closes[-period:]
-    mid = sum(window) / period
-    variance = sum((x - mid) ** 2 for x in window) / period
-    std = math.sqrt(variance)
-    return mid + mult * std, mid, mid - mult * std
-
-
-def calc_support_resistance(candles, lookback=60):
-    recent = candles[-lookback:] if len(candles) >= lookback else candles
-    swing_highs = []
-    swing_lows = []
-    for i in range(2, len(recent) - 2):
-        h = recent[i]["high"]
-        l = recent[i]["low"]
-        if h > recent[i-1]["high"] and h > recent[i-2]["high"] and h > recent[i+1]["high"] and h > recent[i+2]["high"]:
-            swing_highs.append(h)
-        if l < recent[i-1]["low"] and l < recent[i-2]["low"] and l < recent[i+1]["low"] and l < recent[i+2]["low"]:
-            swing_lows.append(l)
-    resistance = max(swing_highs[-3:]) if swing_highs else max(c["high"] for c in recent)
-    support = min(swing_lows[-3:]) if swing_lows else min(c["low"] for c in recent)
-    return round(support, 5), round(resistance, 5)
-
-
-def get_htf_trend(pair, interval):
-    htf_map = {"1m": "5m", "5m": "15m", "15m": "1h"}
-    htf = htf_map.get(interval, "5m")
-    try:
-        htf_candles = get_candles(pair, htf)
-        closes = [c["close"] for c in htf_candles]
-        ema9 = calc_ema_series(closes, 9)
-        ema21 = calc_ema_series(closes, 21)
-        if ema9 and ema21:
-            if ema9[-1] > ema21[-1]:
-                return "UP"
-            elif ema9[-1] < ema21[-1]:
-                return "DOWN"
-    except Exception:
-        pass
-    return "NEUTRAL"
-
-
-def analyze_candles(candles, htf_trend="NEUTRAL"):
-    closes = [c["close"] for c in candles]
-    last = candles[-1]
-    prev = candles[-2]
-    price = last["close"]
-
-    ema9_s = calc_ema_series(closes, 9)
-    ema21_s = calc_ema_series(closes, 21)
-    ema50_s = calc_ema_series(closes, 50)
-    ema9 = ema9_s[-1] if ema9_s else None
-    ema21 = ema21_s[-1] if ema21_s else None
-    ema50 = ema50_s[-1] if ema50_s else None
-
-    rsi = calc_rsi(closes, 14)
-    macd_val, macd_sig, macd_hist = calc_macd(closes)
-    bb_up, bb_mid, bb_low = calc_bollinger(closes, 20, 2.0)
-    support, resistance = calc_support_resistance(candles, 60)
-
-    up_score = 0
-    down_score = 0
-    reasons = []
-
-    # 1. EMA Trend (20 pts)
-    if ema9 and ema21 and ema50:
-        if ema9 > ema21 > ema50:
-            up_score += 20
-            reasons.append("Strong Uptrend (EMA 9>21>50)")
-        elif ema9 < ema21 < ema50:
-            down_score += 20
-            reasons.append("Strong Downtrend (EMA 9<21<50)")
-        elif ema9 > ema21:
-            up_score += 12
-            reasons.append("Mild Uptrend (EMA 9>21)")
-        elif ema9 < ema21:
-            down_score += 12
-            reasons.append("Mild Downtrend (EMA 9<21)")
-
-    # 2. Support & Resistance Zone (20 pts)
-    rng = resistance - support
-    if rng > 0:
-        pos = (price - support) / rng
-        if pos <= 0.18:
-            up_score += 20
-            reasons.append(f"At Support Zone ({support})")
-        elif pos >= 0.82:
-            down_score += 20
-            reasons.append(f"At Resistance Zone ({resistance})")
-        elif 0.50 < pos < 0.82:
-            up_score += 8
-        elif 0.18 < pos < 0.50:
-            down_score += 8
-
-    # 3. RSI 14 (20 pts)
-    if rsi is not None:
-        if rsi <= 32:
-            up_score += 20
-            reasons.append(f"RSI {rsi} (Oversold Bounce)")
-        elif rsi >= 68:
-            down_score += 20
-            reasons.append(f"RSI {rsi} (Overbought Drop)")
-        elif 52 <= rsi < 68:
-            up_score += 14
-            reasons.append(f"RSI {rsi} (Bullish Power)")
-        elif 32 < rsi <= 48:
-            down_score += 14
-            reasons.append(f"RSI {rsi} (Bearish Power)")
-
-    # 4. Bollinger Bands (15 pts)
-    if bb_up and bb_mid and bb_low:
-        if price <= bb_low:
-            up_score += 15
-            reasons.append("Touched Lower BB (Reversal Up)")
-        elif price >= bb_up:
-            down_score += 15
-            reasons.append("Touched Upper BB (Reversal Down)")
-        elif price > bb_mid:
-            up_score += 10
-        elif price < bb_mid:
-            down_score += 10
-
-    # 5. MACD (15 pts)
-    if macd_hist is not None:
-        if macd_val > macd_sig and macd_hist > 0:
-            up_score += 15
-            reasons.append("MACD Bullish Cross")
-        elif macd_val < macd_sig and macd_hist < 0:
-            down_score += 15
-            reasons.append("MACD Bearish Cross")
-
-    # 6. Advanced Price Action, Pullback & Breakout (Step 2)
-    body = abs(last["close"] - last["open"])
-    prev_body = abs(prev["close"] - prev["open"])
-    c_range = last["high"] - last["low"]
-    upper_wick = last["high"] - max(last["open"], last["close"])
-    lower_wick = min(last["open"], last["close"]) - last["low"]
-
-    # 6a. Candlestick Patterns (Pin Bar, Hammer, Shooting Star, Doji, Engulfing)
-    if c_range > 0:
-        if body <= c_range * 0.15:
-            up_score = max(0, up_score - 10)
-            down_score = max(0, down_score - 10)
-            reasons.append("Doji Candle (Wait)")
-        elif lower_wick >= body * 2.0 and upper_wick <= body * 0.6:
-            up_score += 15
-            reasons.append("Hammer / Bullish Pin Bar ▲")
-        elif upper_wick >= body * 2.0 and lower_wick <= body * 0.6:
-            down_score += 15
-            reasons.append("Shooting Star / Bearish Pin ▼")
-        elif last["close"] > last["open"]:
-            if prev["close"] < prev["open"] and body > prev_body:
-                up_score += 12
-                reasons.append("Bullish Engulfing ▲")
-            elif last["close"] > prev["close"]:
-                up_score += 6
-        elif last["close"] < last["open"]:
-            if prev["close"] > prev["open"] and body > prev_body:
-                down_score += 12
-                reasons.append("Bearish Engulfing ▼")
-            elif last["close"] < prev["close"]:
-                down_score += 6
-
-    # 6b. Zone Breakout vs Bounce Check (Last 24 candles)
-    if len(candles) >= 26 and c_range > 0:
-        prev_res = max(c["high"] for c in candles[-25:-1])
-        prev_sup = min(c["low"] for c in candles[-25:-1])
-        if last["close"] > prev_res and body >= c_range * 0.55:
-            up_score += 15
-            down_score = max(0, down_score - 15)
-            reasons.append("Resistance Breakout ▲")
-        elif last["close"] < prev_sup and body >= c_range * 0.55:
-            down_score += 15
-            up_score = max(0, up_score - 15)
-            reasons.append("Support Breakout ▼")
-
-    # 6c. Pullback / Exhaustion Filter (4 consecutive same-color candles)
-    if len(candles) >= 4:
-        last4 = candles[-4:]
-        if all(c["close"] > c["open"] for c in last4):
-            up_score = max(0, up_score - 15)
-            reasons.append("4 Green Candles (Pullback Risk)")
-        elif all(c["close"] < c["open"] for c in last4):
-            down_score = max(0, down_score - 15)
-            reasons.append("4 Red Candles (Pullback Risk)")
-    # 6d. Volume Confirmation Filter (Step 3)
-    if len(candles) >= 12:
-        prev_vols = [c.get("volume", 0.0) for c in candles[-11:-1]]
-        avg_vol = sum(prev_vols) / len(prev_vols)
-        curr_vol = last.get("volume", 0.0)
-        if avg_vol > 0:
-            if curr_vol >= avg_vol * 1.3:
-                if last["close"] > last["open"]:
-                    up_score += 10
-                    reasons.append("High Buy Volume ▲")
-                elif last["close"] < last["open"]:
-                    down_score += 10
-                    reasons.append("High Sell Volume ▼")
-            elif curr_vol < avg_vol * 0.5:
-                up_score = max(0, up_score - 8)
-                down_score = max(0, down_score - 8)
-                reasons.append("Low Volume (Weak Move)")
-    # 6e. SMC Break of Structure (BOS) (Step 4)
-    if len(candles) >= 20:
-        recent_sw_h = []
-        recent_sw_l = []
-        for i in range(len(candles) - 18, len(candles) - 3):
-            if candles[i]["high"] > candles[i-1]["high"] and candles[i]["high"] > candles[i+1]["high"]:
-                recent_sw_h.append(candles[i]["high"])
-            if candles[i]["low"] < candles[i-1]["low"] and candles[i]["low"] < candles[i+1]["low"]:
-                recent_sw_l.append(candles[i]["low"])
-        if recent_sw_h and last["close"] > recent_sw_h[-1] and prev["close"] <= recent_sw_h[-1]:
-            up_score += 12
-            reasons.append("SMC Bullish BOS ▲")
-        elif recent_sw_l and last["close"] < recent_sw_l[-1] and prev["close"] >= recent_sw_l[-1]:
-            down_score += 12
-            reasons.append("SMC Bearish BOS ▼")            
-    # 7. Multi-Timeframe (MTF) Trend Filter
-    # 7. Multi-Timeframe (MTF) Smart Confirmation Filter
-    if up_score > down_score and up_score >= 60:
-        if htf_trend == "UP":
-            up_score += 5
-            reasons.append("5m Supports UP ✓")
-        elif htf_trend == "DOWN":
-            up_score = max(0, up_score - 10)
-            reasons.append("5m Opposes UP (Caution)")
-    elif down_score > up_score and down_score >= 60:
-        if htf_trend == "DOWN":
-            down_score += 5
-            reasons.append("5m Supports DOWN ✓")
-        elif htf_trend == "UP":
-            down_score = max(0, down_score - 10)
-            reasons.append("5m Opposes DOWN (Caution)")
-    up_score = min(up_score, 100)
-    down_score = min(down_score, 100)
-
-    if up_score >= 80 and up_score > down_score:
-        signal = "UP"
-        confidence = up_score
-    elif down_score >= 80 and down_score > up_score:
-        signal = "DOWN"
-        confidence = down_score
-    else:
-        signal = "WAIT"
-        confidence = max(up_score, down_score)
-
-    return {
-        "signal": signal,
-        "confidence": confidence,
-        "up_score": up_score,
-        "down_score": down_score,
-        "rsi": rsi if rsi is not None else "--",
-        "support": support,
-        "resistance": resistance,
-        "macd": "Bullish" if (macd_hist and macd_hist > 0) else "Bearish" if (macd_hist and macd_hist < 0) else "Neutral",
-        "reasons": reasons[:6],
-    }
-
-NEWS_CACHE = {"ts": 0, "data": []}
-
-def check_high_impact_news(pair):
-    now = time.time()
-    if now - NEWS_CACHE["ts"] > 3600:
+# ==============================================================================
+# HTTP FETCHING WITH RETRY & TIMEOUT
+# ==============================================================================
+def fetch_json(url, timeout=8, retries=2):
+    last_err = None
+    for _ in range(retries + 1):
         try:
-            NEWS_CACHE["data"] = fetch_json("https://nfs.faireconomy.media/ff_calendar_thisweek.json")
-            NEWS_CACHE["ts"] = now
-        except Exception:
-            return None
-    currencies = []
-    for cur in ("USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF"):
-        if cur in pair:
-            currencies.append(cur)
-    if "USDT" in pair or "XAU" in pair:
-        if "USD" not in currencies:
-            currencies.append("USD")
-    now_dt = datetime.now(timezone.utc)
-    for ev in NEWS_CACHE["data"]:
-        if ev.get("impact") == "High" and ev.get("country") in currencies:
-            try:
-                ev_dt = datetime.fromisoformat(ev["date"]).astimezone(timezone.utc)
-                if abs((now_dt - ev_dt).total_seconds()) <= 900:
-                    return f"{ev.get('country')} - {ev.get('title', 'News')}"
-            except Exception:
-                continue
-    return None
-def fetch_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+            req = urllib.request.Request(url, headers={"User-Agent": "TradeSensePro/2.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            last_err = e
+            time.sleep(0.35)
+    raise RuntimeError(f"API fetch failed: {last_err}")
 
 
-def get_candles(pair, interval):
+def get_candles(pair, interval, limit=160):
+    now = time.time()
+    cache_ttl = 4 if interval == "1m" else 15 if interval == "5m" else 45
+    cache_key = f"{pair}_{interval}_{limit}"
+    cached = CANDLE_CACHE.get(cache_key)
+    if cached and (now - cached["ts"] < cache_ttl):
+        return cached["candles"], cached["meta"]
+
     if pair in CRYPTO_PAIRS:
         sym = CRYPTO_PAIRS[pair]
         for base in ("https://api.binance.com", "https://data-api.binance.vision"):
             try:
-                raw = fetch_json(f"{base}/api/v3/klines?symbol={sym}&interval={interval}&limit=100")
-                return [
+                raw = fetch_json(f"{base}/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}")
+                candles = [
                     {
                         "time": int(x[0]) // 1000,
                         "open": float(x[1]),
@@ -386,155 +87,1021 @@ def get_candles(pair, interval):
                         "volume": float(x[5]),
                     }
                     for x in raw
+                    if float(x[2]) >= float(x[3])
                 ]
+                meta = {
+                    "source": "Binance Spot API",
+                    "has_real_volume": True,
+                    "asset_type": "Crypto Spot",
+                }
+                CANDLE_CACHE[cache_key] = {"ts": now, "candles": candles, "meta": meta}
+                return candles, meta
             except Exception:
                 continue
-        raise RuntimeError("Binance Spot data unavailable.")
-    elif pair in FOREX_PAIRS:
+        raise RuntimeError("Binance Spot API unavailable.")
+
+    if pair in FOREX_PAIRS:
         ticker = FOREX_PAIRS[pair]
-        rng = "1d" if interval == "1m" else "5d"
-        data = fetch_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval={interval}&range={rng}")
-        res = data["chart"]["result"][0]
+        yh_int = "60m" if interval in ("1h", "4h") else interval
+        rng = "1d" if yh_int == "1m" else "5d" if yh_int in ("5m", "15m") else "1mo"
+        data = fetch_json(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval={yh_int}&range={rng}"
+        )
+        result = data.get("chart", {}).get("result")
+        if not result:
+            raise RuntimeError("Yahoo Finance returned empty market data.")
+        res = result[0]
         ts = res.get("timestamp", [])
-        q = res["indicators"]["quote"][0]
+        q = res.get("indicators", {}).get("quote", [{}])[0]
         vols = q.get("volume", [])
-        candles = []
+        raw_candles = []
         for i in range(len(ts)):
             o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
             v = float(vols[i]) if i < len(vols) and vols[i] is not None else 0.0
             if None not in (o, h, l, c) and h >= l:
-                candles.append(
+                raw_candles.append(
                     {
                         "time": int(ts[i]),
-                        "open": round(o, 5),
-                        "high": round(h, 5),
-                        "low": round(l, 5),
-                        "close": round(c, 5),
+                        "open": round(float(o), 5),
+                        "high": round(float(h), 5),
+                        "low": round(float(l), 5),
+                        "close": round(float(c), 5),
                         "volume": v,
                     }
-        )
-        if len(candles) < 35:
-            raise RuntimeError("Forex market closed (Weekend). Try BTC/USDT or ETH/USDT.")
-        return candles[-100:]
-    raise RuntimeError("Unsupported pair.")
+                )
+        # Aggregate 60m into 4h if requested
+        if interval == "4h":
+            agg = []
+            for i in range(0, len(raw_candles), 4):
+                chunk = raw_candles[i : i + 4]
+                if chunk:
+                    agg.append(
+                        {
+                            "time": chunk[0]["time"],
+                            "open": chunk[0]["open"],
+                            "high": max(x["high"] for x in chunk),
+                            "low": min(x["low"] for x in chunk),
+                            "close": chunk[-1]["close"],
+                            "volume": sum(x["volume"] for x in chunk),
+                        }
+                    )
+            raw_candles = agg
+
+        if len(raw_candles) < 35:
+            raise RuntimeError("Insufficient Forex/Gold candles (Market may be closed).")
+        is_gold = ticker == "GC=F"
+        meta = {
+            "source": "Yahoo Finance (Gold Futures GC=F — Not Spot XAU/USD)"
+            if is_gold
+            else "Yahoo Finance (Indicative Forex)",
+            "has_real_volume": is_gold and any(c["volume"] > 0 for c in raw_candles[-10:]),
+            "asset_type": "Futures" if is_gold else "Forex",
+        }
+        candles = raw_candles[-limit:]
+        CANDLE_CACHE[cache_key] = {"ts": now, "candles": candles, "meta": meta}
+        return candles, meta
+
+    raise RuntimeError("Unsupported trading pair.")
 
 
-HTML_PAGE = """<!DOCTYPE html>
-<html lang="bn">
+# ==============================================================================
+# TECHNICAL INDICATORS (VALIDATED IMPLEMENTATIONS)
+# ==============================================================================
+def calc_ema_series(values, period):
+    if len(values) < period:
+        return []
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period
+    series = [ema]
+    for v in values[period:]:
+        ema = v * k + ema * (1.0 - k)
+        series.append(ema)
+    return series
+
+
+def calc_rsi_series(closes, period=14):
+    if len(closes) <= period:
+        return []
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    avg_g = sum(gains[:period]) / period
+    avg_l = sum(losses[:period]) / period
+    out = [100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + avg_g / avg_l)), 2)]
+    for i in range(period, len(gains)):
+        avg_g = (avg_g * (period - 1) + gains[i]) / period
+        avg_l = (avg_l * (period - 1) + losses[i]) / period
+        out.append(100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + avg_g / avg_l)), 2))
+    return out
+
+
+def calc_stoch_rsi(closes, period=14):
+    rsi_s = calc_rsi_series(closes, period)
+    if len(rsi_s) < period:
+        return None
+    window = rsi_s[-period:]
+    lo, hi = min(window), max(window)
+    if hi == lo:
+        return 50.0
+    return round(((rsi_s[-1] - lo) / (hi - lo)) * 100.0, 2)
+
+
+def calc_macd(closes):
+    if len(closes) < 35:
+        return None, None, None
+    e12 = calc_ema_series(closes, 12)
+    e26 = calc_ema_series(closes, 26)
+    off = len(e12) - len(e26)
+    macd_line = [e12[i + off] - e26[i] for i in range(len(e26))]
+    sig_line = calc_ema_series(macd_line, 9)
+    if not sig_line:
+        return None, None, None
+    return macd_line[-1], sig_line[-1], macd_line[-1] - sig_line[-1]
+
+
+def calc_bollinger(closes, period=20, mult=2.0):
+    if len(closes) < period:
+        return None, None, None
+    w = closes[-period:]
+    mid = sum(w) / period
+    std = math.sqrt(sum((x - mid) ** 2 for x in w) / period)
+    return mid + mult * std, mid, mid - mult * std
+
+
+def calc_atr_series(candles, period=14):
+    if len(candles) <= period:
+        return []
+    trs = []
+    for i in range(1, len(candles)):
+        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atr = sum(trs[:period]) / period
+    out = [atr]
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / period
+        out.append(atr)
+    return out
+
+
+def calc_adx(candles, period=14):
+    if len(candles) < period * 2 + 2:
+        return None
+    plus_dm, minus_dm, trs = [], [], []
+    for i in range(1, len(candles)):
+        up = candles[i]["high"] - candles[i - 1]["high"]
+        dn = candles[i - 1]["low"] - candles[i]["low"]
+        plus_dm.append(up if up > dn and up > 0 else 0.0)
+        minus_dm.append(dn if dn > up and dn > 0 else 0.0)
+        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    tr14 = sum(trs[:period])
+    p14 = sum(plus_dm[:period])
+    m14 = sum(minus_dm[:period])
+    dxs = []
+    for i in range(period, len(trs)):
+        tr14 = tr14 - (tr14 / period) + trs[i]
+        p14 = p14 - (p14 / period) + plus_dm[i]
+        m14 = m14 - (m14 / period) + minus_dm[i]
+        if tr14 == 0:
+            continue
+        pdi = 100.0 * (p14 / tr14)
+        mdi = 100.0 * (m14 / tr14)
+        if pdi + mdi > 0:
+            dxs.append(100.0 * abs(pdi - mdi) / (pdi + mdi))
+    if len(dxs) < period:
+        return None
+    adx = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx = (adx * (period - 1) + dx) / period
+    return round(adx, 2)
+
+
+def calc_vwap(candles, lookback=30):
+    recent = candles[-lookback:]
+    pv = sum(((c["high"] + c["low"] + c["close"]) / 3.0) * c.get("volume", 0.0) for c in recent)
+    v = sum(c.get("volume", 0.0) for c in recent)
+    return round(pv / v, 5) if v > 0 else None
+
+
+# ==============================================================================
+# MARKET STRUCTURE & SMC (HH/HL, LH/LL, BOS, CHoCH, OB, FVG, LIQUIDITY SWEEP)
+# ==============================================================================
+def analyze_market_structure(candles):
+    recent = candles[-60:] if len(candles) >= 60 else candles
+    sw_highs, sw_lows = [], []
+    for i in range(2, len(recent) - 2):
+        h, l = recent[i]["high"], recent[i]["low"]
+        if h > recent[i - 1]["high"] and h > recent[i - 2]["high"] and h > recent[i + 1]["high"] and h > recent[i + 2]["high"]:
+            sw_highs.append((i, h))
+        if l < recent[i - 1]["low"] and l < recent[i - 2]["low"] and l < recent[i + 1]["low"] and l < recent[i + 2]["low"]:
+            sw_lows.append((i, l))
+
+    resistance = max(x[1] for x in sw_highs[-3:]) if sw_highs else max(c["high"] for c in recent)
+    support = min(x[1] for x in sw_lows[-3:]) if sw_lows else min(c["low"] for c in recent)
+
+    structure = "RANGING"
+    if len(sw_highs) >= 2 and len(sw_lows) >= 2:
+        hh = sw_highs[-1][1] > sw_highs[-2][1]
+        hl = sw_lows[-1][1] > sw_lows[-2][1]
+        lh = sw_highs[-1][1] < sw_highs[-2][1]
+        ll = sw_lows[-1][1] < sw_lows[-2][1]
+        if hh and hl:
+            structure = "UPTREND (HH/HL)"
+        elif lh and ll:
+            structure = "DOWNTREND (LH/LL)"
+
+    last, prev = recent[-1], recent[-2]
+    bos, choch, sweep, fvg, ob = None, None, None, None, None
+
+    if sw_highs:
+        last_sh = sw_highs[-1][1]
+        if last["close"] > last_sh and prev["close"] <= last_sh:
+            if structure.startswith("DOWN"):
+                choch = "BULLISH_CHOCH"
+            else:
+                bos = "BULLISH_BOS"
+        elif last["high"] > last_sh and last["close"] < last_sh:
+            sweep = "BEARISH_LIQUIDITY_SWEEP"
+
+    if sw_lows:
+        last_sl = sw_lows[-1][1]
+        if last["close"] < last_sl and prev["close"] >= last_sl:
+            if structure.startswith("UP"):
+                choch = "BEARISH_CHOCH"
+            else:
+                bos = "BEARISH_BOS"
+        elif last["low"] < last_sl and last["close"] > last_sl:
+            sweep = "BULLISH_LIQUIDITY_SWEEP"
+
+    # Fair Value Gap (FVG) on last 3 closed candles
+    if len(recent) >= 3:
+        c1, c3 = recent[-3], recent[-1]
+        if c1["high"] < c3["low"]:
+            fvg = "BULLISH_FVG"
+        elif c1["low"] > c3["high"]:
+            fvg = "BEARISH_FVG"
+
+    # Order Block (OB): last opposite candle before strong BOS
+    if bos == "BULLISH_BOS" or choch == "BULLISH_CHOCH":
+        for c in reversed(recent[-6:-1]):
+            if c["close"] < c["open"]:
+                ob = f"Bullish OB ({round(c['low'], 5)})"
+                break
+    elif bos == "BEARISH_BOS" or choch == "BEARISH_CHOCH":
+        for c in reversed(recent[-6:-1]):
+            if c["close"] > c["open"]:
+                ob = f"Bearish OB ({round(c['high'], 5)})"
+                break
+
+    return {
+        "support": round(support, 5),
+        "resistance": round(resistance, 5),
+        "structure": structure,
+        "bos": bos,
+        "choch": choch,
+        "sweep": sweep,
+        "fvg": fvg,
+        "ob": ob,
+    }
+
+
+# ==============================================================================
+# NEWS FILTER (FOREX FACTORY WITH EXPLICIT WARNING ON FAILURE)
+# ==============================================================================
+def check_news_risk(pair, blackout_mins=15):
+    now = time.time()
+    if now - NEWS_CACHE["ts"] > 1800 or not NEWS_CACHE["ok"]:
+        try:
+            NEWS_CACHE["data"] = fetch_json("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=6, retries=1)
+            NEWS_CACHE["ts"] = now
+            NEWS_CACHE["ok"] = True
+            NEWS_CACHE["error"] = None
+        except Exception:
+            NEWS_CACHE["ok"] = False
+            NEWS_CACHE["error"] = "News feed unavailable — verify economic calendar manually."
+
+    if not NEWS_CACHE["ok"]:
+        return {"blocked": False, "warning": NEWS_CACHE["error"], "event": None}
+
+    currencies = [c for c in ("USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF") if c in pair]
+    if "USDT" in pair or "GC=F" in pair or "Gold" in pair:
+        if "USD" not in currencies:
+            currencies.append("USD")
+
+    now_dt = datetime.now(timezone.utc)
+    sec_window = blackout_mins * 60
+    for ev in NEWS_CACHE["data"]:
+        if ev.get("impact") == "High" and ev.get("country") in currencies:
+            try:
+                ev_dt = datetime.fromisoformat(ev["date"]).astimezone(timezone.utc)
+                diff = (ev_dt - now_dt).total_seconds()
+                if abs(diff) <= sec_window:
+                    return {
+                        "blocked": True,
+                        "warning": f"High Impact News ({ev.get('country')}): {ev.get('title')} at {ev_dt.strftime('%H:%M UTC')}",
+                        "event": ev.get("title"),
+                    }
+            except Exception:
+                continue
+    return {"blocked": False, "warning": None, "event": None}
+
+
+# ==============================================================================
+# CORE ANALYSIS ENGINE (CLOSED-CANDLE ONLY, MULTI-SCORE, NO FAKE WIN PROBABILITY)
+# ==============================================================================
+def get_tf_trend_direction(candles):
+    if len(candles) < 52:
+        return "NEUTRAL"
+    closes = [c["close"] for c in candles]
+    e9 = calc_ema_series(closes, 9)[-1]
+    e21 = calc_ema_series(closes, 21)[-1]
+    e50 = calc_ema_series(closes, 50)[-1]
+    if e9 > e21 > e50:
+        return "UP"
+    if e9 < e21 < e50:
+        return "DOWN"
+    return "NEUTRAL"
+
+
+def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, news_info=None):
+    if len(closed_candles) < 55:
+        return {
+            "signal": "WAIT",
+            "technical_score": 0,
+            "direction_bias": "NEUTRAL",
+            "sub_scores": {},
+            "reasons": ["Insufficient historical candles for reliable analysis."],
+            "warnings": ["Minimum 55 closed candles required."],
+            "market_condition": "Unavailable",
+            "volatility_status": "Unknown",
+        }
+
+    closes = [c["close"] for c in closed_candles]
+    last, prev = closed_candles[-1], closed_candles[-2]
+    price = last["close"]
+
+    e9 = calc_ema_series(closes, 9)[-1]
+    e21 = calc_ema_series(closes, 21)[-1]
+    e50 = calc_ema_series(closes, 50)[-1]
+    rsi_s = calc_rsi_series(closes, 14)
+    rsi = rsi_s[-1] if rsi_s else 50.0
+    stoch_rsi = calc_stoch_rsi(closes, 14)
+    macd_v, macd_s, macd_h = calc_macd(closes)
+    bb_up, bb_mid, bb_low = calc_bollinger(closes, 20, 2.0)
+    adx = calc_adx(closed_candles, 14) or 0.0
+    atr_s = calc_atr_series(closed_candles, 14)
+    atr = atr_s[-1] if atr_s else 0.0
+    avg_atr = sum(atr_s[-20:]) / len(atr_s[-20:]) if len(atr_s) >= 20 else atr
+    vwap = calc_vwap(closed_candles) if meta.get("has_real_volume") else None
+    smc = analyze_market_structure(closed_candles)
+
+    reasons = []
+    warnings = []
+    blockers = []
+
+    # 1. Trend Score (-25 to +25)
+    trend_pts = 0
+    if e9 > e21 > e50:
+        trend_pts += 15
+        reasons.append("Bullish EMA Alignment (9>21>50)")
+    elif e9 < e21 < e50:
+        trend_pts -= 15
+        reasons.append("Bearish EMA Alignment (9<21<50)")
+    if smc["structure"] == "UPTREND (HH/HL)":
+        trend_pts += 10
+    elif smc["structure"] == "DOWNTREND (LH/LL)":
+        trend_pts -= 10
+    if vwap is not None:
+        if price > vwap:
+            trend_pts += 5
+        elif price < vwap:
+            trend_pts -= 5
+    trend_pts = max(-25, min(25, trend_pts))
+
+    # 2. Momentum Score (-25 to +25) — Context-aware RSI/MACD/StochRSI
+    mom_pts = 0
+    if macd_h is not None:
+        if macd_v > macd_s and macd_h > 0:
+            mom_pts += 10
+            reasons.append("MACD Bullish")
+        elif macd_v < macd_s and macd_h < 0:
+            mom_pts -= 10
+            reasons.append("MACD Bearish")
+
+    # Context-aware RSI: do NOT blindly reverse strong trends
+    if trend_pts >= 10:
+        if 45 <= rsi <= 68:
+            mom_pts += 10
+        elif rsi > 75:
+            warnings.append(f"RSI Overextended ({rsi}) — Late Entry Risk")
+            mom_pts -= 5
+    elif trend_pts <= -10:
+        if 32 <= rsi <= 55:
+            mom_pts -= 10
+        elif rsi < 25:
+            warnings.append(f"RSI Overextended ({rsi}) — Late Entry Risk")
+            mom_pts += 5
+    else:
+        if rsi <= 30 and stoch_rsi is not None and stoch_rsi <= 20:
+            mom_pts += 12
+            reasons.append("Range Oversold (RSI+StochRSI)")
+        elif rsi >= 70 and stoch_rsi is not None and stoch_rsi >= 80:
+            mom_pts -= 12
+            reasons.append("Range Overbought (RSI+StochRSI)")
+    mom_pts = max(-25, min(25, mom_pts))
+
+    # 3. Price Action & SMC Score (-25 to +25)
+    pa_pts = 0
+    body = abs(last["close"] - last["open"])
+    prev_body = abs(prev["close"] - prev["open"])
+    c_range = last["high"] - last["low"]
+    up_wick = last["high"] - max(last["open"], last["close"])
+    lo_wick = min(last["open"], last["close"]) - last["low"]
+
+    if c_range > 0:
+        if body <= c_range * 0.15:
+            blockers.append("Doji / Indecision Candle")
+        elif lo_wick >= body * 2.0 and up_wick <= body * 0.6:
+            pa_pts += 12
+            reasons.append("Bullish Pin Bar / Hammer")
+        elif up_wick >= body * 2.0 and lo_wick <= body * 0.6:
+            pa_pts -= 12
+            reasons.append("Bearish Pin Bar / Shooting Star")
+        elif last["close"] > last["open"] and prev["close"] < prev["open"] and body > prev_body:
+            pa_pts += 10
+            reasons.append("Bullish Engulfing")
+        elif last["close"] < last["open"] and prev["close"] > prev["open"] and body > prev_body:
+            pa_pts -= 10
+            reasons.append("Bearish Engulfing")
+
+    if smc["bos"] == "BULLISH_BOS" or smc["choch"] == "BULLISH_CHOCH":
+        pa_pts += 10
+        reasons.append(smc["bos"] or smc["choch"])
+    elif smc["bos"] == "BEARISH_BOS" or smc["choch"] == "BEARISH_CHOCH":
+        pa_pts -= 10
+        reasons.append(smc["bos"] or smc["choch"])
+
+    if smc["sweep"] == "BULLISH_LIQUIDITY_SWEEP":
+        pa_pts += 8
+        reasons.append("Bullish Liquidity Sweep")
+    elif smc["sweep"] == "BEARISH_LIQUIDITY_SWEEP":
+        pa_pts -= 8
+        reasons.append("Bearish Liquidity Sweep")
+
+    if smc["fvg"] == "BULLISH_FVG":
+        pa_pts += 5
+    elif smc["fvg"] == "BEARISH_FVG":
+        pa_pts -= 5
+    pa_pts = max(-25, min(25, pa_pts))
+
+    # 4. Volatility & Market Condition Score (0 to 100)
+    vol_ratio = (atr / avg_atr) if avg_atr > 0 else 1.0
+    if adx < 18:
+        market_condition = "Sideways / Choppy"
+        blockers.append(f"Sideways Market (ADX {adx} < 18)")
+    elif adx >= 25:
+        market_condition = "Strong Trend"
+    else:
+        market_condition = "Developing Trend"
+
+    if vol_ratio < 0.55:
+        volatility_status = "Low Volatility"
+        vol_score = 35
+        blockers.append("Low Volatility — Unsuitable for Binary Expiry")
+    elif vol_ratio > 2.2:
+        volatility_status = "Extreme Spike"
+        vol_score = 30
+        blockers.append("Sudden Volatility Spike — High Risk")
+    else:
+        volatility_status = "Normal / Healthy"
+        vol_score = 85
+
+    # Exhaustion check (4 consecutive same-color candles)
+    last4 = closed_candles[-4:]
+    if all(c["close"] > c["open"] for c in last4):
+        warnings.append("4 Consecutive Green Candles (Pullback Risk)")
+        if expiry == "1m":
+            blockers.append("1m Late Entry After 4 Green Candles")
+    elif all(c["close"] < c["open"] for c in last4):
+        warnings.append("4 Consecutive Red Candles (Pullback Risk)")
+        if expiry == "1m":
+            blockers.append("1m Late Entry After 4 Red Candles")
+
+    # S/R Proximity Filter (Do not buy right into resistance or sell right into support)
+    sr_range = smc["resistance"] - smc["support"]
+    net_raw = trend_pts + mom_pts + pa_pts
+    if sr_range > 0:
+        pos = (price - smc["support"]) / sr_range
+        if net_raw > 0 and pos >= 0.90 and smc["bos"] != "BULLISH_BOS":
+            blockers.append("Price Too Close to Resistance (No Breakout)")
+        elif net_raw < 0 and pos <= 0.10 and smc["bos"] != "BEARISH_BOS":
+            blockers.append("Price Too Close to Support (No Breakout)")
+
+    # 5. Multi-Timeframe (MTF) Score
+    mtf_score = 50
+    mtf_agreement = "Neutral"
+    if mtf_trends:
+        t_list = [mtf_trends.get("short"), mtf_trends.get("medium"), mtf_trends.get("higher")]
+        up_cnt = t_list.count("UP")
+        dn_cnt = t_list.count("DOWN")
+        if net_raw > 0:
+            if up_cnt == 3:
+                mtf_score, mtf_agreement = 100, "Full Bullish Agreement (3/3)"
+            elif up_cnt == 2 and dn_cnt == 0:
+                mtf_score, mtf_agreement = 75, "Partial Bullish Agreement"
+            elif dn_cnt >= 2:
+                mtf_score, mtf_agreement = 20, "MTF Conflict (Higher TFs Bearish)"
+                blockers.append("Multi-Timeframe Conflict")
+        elif net_raw < 0:
+            if dn_cnt == 3:
+                mtf_score, mtf_agreement = 100, "Full Bearish Agreement (3/3)"
+            elif dn_cnt == 2 and up_cnt == 0:
+                mtf_score, mtf_agreement = 75, "Partial Bearish Agreement"
+            elif up_cnt >= 2:
+                mtf_score, mtf_agreement = 20, "MTF Conflict (Higher TFs Bullish)"
+                blockers.append("Multi-Timeframe Conflict")
+
+    # 6. Data Quality & Volume Score
+    dq_score = 90 if meta.get("has_real_volume") else 70
+    if not meta.get("has_real_volume"):
+        warnings.append("Real volume unavailable for this asset (VWAP/Volume disabled).")
+
+    if news_info:
+        if news_info.get("blocked"):
+            blockers.append(news_info["warning"])
+        elif news_info.get("warning"):
+            warnings.append(news_info["warning"])
+            dq_score = max(40, dq_score - 15)
+
+    # Expiry-specific threshold (5m requires stronger MTF/Trend; 1m requires sharper momentum)
+    min_tech_threshold = 72 if expiry in ("1m", "2m") else 75
+    abs_raw = abs(net_raw)  # max 75
+    technical_score = int(round((abs_raw / 75.0) * 70 + (mtf_score / 100.0) * 20 + (vol_score / 100.0) * 10))
+    technical_score = max(0, min(100, technical_score))
+
+    if blockers:
+        signal = "WAIT"
+        direction_bias = "UP" if net_raw > 0 else "DOWN" if net_raw < 0 else "NEUTRAL"
+    elif net_raw > 0 and technical_score >= min_tech_threshold:
+        signal = "UP"
+        direction_bias = "UP"
+    elif net_raw < 0 and technical_score >= min_tech_threshold:
+        signal = "DOWN"
+        direction_bias = "DOWN"
+    else:
+        signal = "WAIT"
+        direction_bias = "UP" if net_raw > 0 else "DOWN" if net_raw < 0 else "NEUTRAL"
+        if not blockers:
+            reasons.append(f"Technical Score ({technical_score}) below {expiry} threshold ({min_tech_threshold})")
+
+    return {
+        "signal": signal,
+        "direction_bias": direction_bias,
+        "technical_score": technical_score,
+        "sub_scores": {
+            "trend": int(((trend_pts + 25) / 50.0) * 100),
+            "momentum": int(((mom_pts + 25) / 50.0) * 100),
+            "price_action": int(((pa_pts + 25) / 50.0) * 100),
+            "volatility": vol_score,
+            "mtf": mtf_score,
+            "data_quality": dq_score,
+        },
+        "indicators": {
+            "rsi": rsi,
+            "stoch_rsi": stoch_rsi if stoch_rsi is not None else "--",
+            "adx": adx,
+            "atr": round(atr, 5),
+            "macd": "Bullish" if (macd_h and macd_h > 0) else "Bearish" if (macd_h and macd_h < 0) else "Neutral",
+            "vwap": vwap if vwap is not None else "N/A",
+            "support": smc["support"],
+            "resistance": smc["resistance"],
+            "structure": smc["structure"],
+            "ob": smc["ob"] or "None",
+            "fvg": smc["fvg"] or "None",
+        },
+        "market_condition": market_condition,
+        "volatility_status": volatility_status,
+        "mtf_agreement": mtf_agreement,
+        "reasons": (blockers[:2] + reasons)[:5],
+        "warnings": warnings[:4],
+        "closed_candle_time": closed_candles[-1]["time"],
+        "closed_candle_price": price,
+    }
+
+
+# ==============================================================================
+# SIGNAL HISTORY & AUTO-EVALUATION (APPEND-ONLY, NEVER MODIFIES EVALUATED)
+# ==============================================================================
+def record_and_evaluate_history(pair, interval, expiry, analysis, closed_candles, meta):
+    now_ts = int(time.time())
+    exp_secs = VALID_EXPIRIES.get(expiry, 1) * 60
+    candle_ts = analysis["closed_candle_time"]
+
+    # Record new directional signal once per closed candle
+    if analysis["signal"] in ("UP", "DOWN"):
+        sig_id = f"{pair}_{interval}_{expiry}_{candle_ts}"
+        if not any(h["id"] == sig_id for h in SIGNAL_HISTORY):
+            SIGNAL_HISTORY.insert(
+                0,
+                {
+                    "id": sig_id,
+                    "asset": pair,
+                    "direction": analysis["signal"],
+                    "signal_time": now_ts,
+                    "candle_close_time": candle_ts,
+                    "timeframe": interval,
+                    "expiry": expiry,
+                    "expiry_target_ts": candle_ts + exp_secs,
+                    "entry_price": analysis["closed_candle_price"],
+                    "exit_price": None,
+                    "score": analysis["technical_score"],
+                    "source": meta["source"],
+                    "outcome": "PENDING",
+                },
+            )
+            if len(SIGNAL_HISTORY) > MAX_HISTORY:
+                SIGNAL_HISTORY.pop()
+
+    # Evaluate PENDING signals for this asset once expiry horizon passes
+    for h in SIGNAL_HISTORY:
+        if h["outcome"] == "PENDING" and h["asset"] == pair and now_ts >= h["expiry_target_ts"] + 15:
+            # Find the first closed candle at or after expiry_target_ts
+            match = next((c for c in closed_candles if c["time"] >= h["expiry_target_ts"]), None)
+            if match:
+                h["exit_price"] = match["close"]
+                if match["close"] == h["entry_price"]:
+                    h["outcome"] = "TIE"
+                elif (h["direction"] == "UP" and match["close"] > h["entry_price"]) or (
+                    h["direction"] == "DOWN" and match["close"] < h["entry_price"]
+                ):
+                    h["outcome"] = "WIN"
+                else:
+                    h["outcome"] = "LOSS"
+
+
+# ==============================================================================
+# WALK-FORWARD HISTORICAL BACKTESTING ENGINE (NO LOOK-AHEAD BIAS)
+# ==============================================================================
+def run_backtest(pair, interval, expiry, payout_pct=82.0):
+    candles, meta = get_candles(pair, interval, limit=400)
+    closed = candles[:-1]
+    if len(closed) < 120:
+        raise RuntimeError("Not enough historical candles for valid backtesting (need >= 120).")
+
+    tf_mins = VALID_TIMEFRAMES[interval] // 60
+    exp_mins = VALID_EXPIRIES[expiry]
+    step_candles = max(1, math.ceil(exp_mins / tf_mins))
+
+    split_idx = int(len(closed) * 0.65)  # 65% In-Sample, 35% Out-of-Sample
+
+    def eval_range(start_i, end_i):
+        total_bars = 0
+        wins = losses = ties = waits = 0
+        up_w = up_t = dn_w = dn_t = 0
+        cur_loss_streak = max_loss_streak = 0
+
+        for i in range(start_i, end_i - step_candles):
+            total_bars += 1
+            hist_slice = closed[: i + 1]  # Strict chronological slice — NO future leakage
+            res = evaluate_closed_candles(hist_slice, meta, expiry=expiry, mtf_trends=None, news_info=None)
+            sig = res["signal"]
+            if sig == "WAIT":
+                waits += 1
+                continue
+            entry_p = closed[i]["close"]
+            exit_p = closed[i + step_candles]["close"]
+            if exit_p == entry_p:
+                ties += 1
+                continue
+            is_win = (sig == "UP" and exit_p > entry_p) or (sig == "DOWN" and exit_p < entry_p)
+            if sig == "UP":
+                up_t += 1
+                if is_win:
+                    up_w += 1
+            else:
+                dn_t += 1
+                if is_win:
+                    dn_w += 1
+
+            if is_win:
+                wins += 1
+                cur_loss_streak = 0
+            else:
+                losses += 1
+                cur_loss_streak += 1
+                max_loss_streak = max(max_loss_streak, cur_loss_streak)
+
+        decided = wins + losses
+        win_rate = round((wins / decided) * 100.0, 2) if decided > 0 else 0.0
+        return {
+            "bars_tested": total_bars,
+            "total_signals": wins + losses + ties,
+            "wins": wins,
+            "losses": losses,
+            "ties": ties,
+            "wait_pct": round((waits / total_bars) * 100.0, 1) if total_bars > 0 else 0.0,
+            "win_rate": win_rate,
+            "up_accuracy": round((up_w / up_t) * 100.0, 1) if up_t > 0 else 0.0,
+            "down_accuracy": round((dn_w / dn_t) * 100.0, 1) if dn_t > 0 else 0.0,
+            "max_losing_streak": max_loss_streak,
+        }
+
+    in_sample = eval_range(60, split_idx)
+    out_of_sample = eval_range(split_idx, len(closed))
+    break_even = round((1.0 / (1.0 + (payout_pct / 100.0))) * 100.0, 2)
+
+    return {
+        "pair": pair,
+        "timeframe": interval,
+        "expiry": expiry,
+        "source": meta["source"],
+        "payout_assumption": payout_pct,
+        "break_even_win_rate": break_even,
+        "in_sample": in_sample,
+        "out_of_sample": out_of_sample,
+        "note": "Historical simulation only (single-TF, excludes live news). Small sample sizes have high statistical uncertainty. Past performance does not guarantee future results.",
+    }
+
+
+# ==============================================================================
+# WEB UI (PROFESSIONAL DARK DASHBOARD)
+# ==============================================================================
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TradeSense AI Pro — 80%+ Signal Bot</title>
+<title>TradeSense AI Pro — Binary Analysis Assistant</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
 <style>
-:root{--bg:#0b0f19;--card:#131a2a;--elev:#1b2438;--border:#24304a;--text:#f1f5f9;--muted:#94a3b8;--accent:#3b82f6;--up:#10b981;--down:#ef4444;--wait:#f59e0b;}
+:root{--bg:#0b0f19;--card:#131a2a;--elev:#1b2438;--border:#24304a;--text:#f1f5f9;--muted:#94a3b8;--accent:#3b82f6;--up:#10b981;--down:#ef4444;--wait:#f59e0b;--gray:#64748b;}
 *{box-sizing:border-box;margin:0;padding:0;}
-body{font-family:sans-serif;background:var(--bg);color:var(--text);padding-bottom:20px;}
+body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);padding-bottom:28px;}
 .header{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:var(--card);border-bottom:1px solid var(--border);}
-.brand{font-weight:700;font-size:1.05rem;}.brand span{color:#38bdf8;}
-.live-dot{font-size:0.75rem;color:var(--up);font-weight:700;}
-.container{max-width:960px;margin:0 auto;padding:10px;display:flex;flex-direction:column;gap:10px;}
+.brand{font-weight:800;font-size:1.05rem;}.brand span{color:#38bdf8;}
+.status-pill{font-size:0.72rem;font-weight:700;padding:4px 8px;border-radius:6px;background:var(--elev);}
+.st-live{color:var(--up);}.st-err{color:var(--gray);}
+.container{max-width:980px;margin:0 auto;padding:10px;display:flex;flex-direction:column;gap:10px;}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px;}
-.controls{display:flex;flex-wrap:wrap;gap:8px;}
-select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--border);padding:9px;border-radius:8px;font-weight:700;font-size:0.9rem;}
-.tf-row{display:flex;gap:6px;flex:1;}
-.tf-btn{flex:1;padding:9px;background:var(--elev);color:var(--muted);border:1px solid var(--border);border-radius:8px;font-weight:700;cursor:pointer;}
-.tf-btn.active{background:var(--accent);color:#fff;border-color:var(--accent);}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;}
+select,button{background:var(--elev);color:var(--text);border:1px solid var(--border);padding:8px 10px;border-radius:8px;font-weight:700;font-size:0.85rem;cursor:pointer;}
+select{flex:1;min-width:160px;}
+.btn-active{background:var(--accent);color:#fff;border-color:var(--accent);}
+.btn-green{background:var(--up);color:#fff;border-color:var(--up);}
 .sig-box{text-align:center;padding:14px;border-radius:10px;border:2px solid var(--border);}
-.sig-UP{background:rgba(16,185,129,0.16);border-color:var(--up);color:var(--up);}
-.sig-DOWN{background:rgba(239,68,68,0.16);border-color:var(--down);color:var(--down);}
-.sig-WAIT{background:rgba(245,158,11,0.14);border-color:var(--wait);color:var(--wait);}
-.sig-main{font-size:1.8rem;font-weight:900;letter-spacing:0.5px;}
-.conf-row{display:flex;justify-content:center;gap:14px;margin-top:6px;font-size:0.82rem;font-weight:700;}
-.sig-sub{font-size:0.78rem;color:var(--text);margin-top:6px;line-height:1.4;}
-.ind-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px;text-align:center;}
-.ind-item{background:var(--elev);padding:8px;border-radius:8px;font-size:0.82rem;}
-.ind-item span{display:block;color:var(--muted);font-size:0.7rem;margin-bottom:2px;}
-.price-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:0.88rem;}
-.chart-wrap{position:relative;height:240px;background:#0e1422;border-radius:10px;overflow:hidden;}
+.sig-UP{background:rgba(16,185,129,0.14);border-color:var(--up);color:var(--up);}
+.sig-DOWN{background:rgba(239,68,68,0.14);border-color:var(--down);color:var(--down);}
+.sig-WAIT{background:rgba(245,158,11,0.12);border-color:var(--wait);color:var(--wait);}
+.sig-UNAVAILABLE{background:rgba(100,116,139,0.15);border-color:var(--gray);color:var(--gray);}
+.sig-main{font-size:1.75rem;font-weight:900;margin:4px 0;}
+.meta-line{font-size:0.74rem;color:var(--muted);margin-top:4px;}
+.warn-box{background:rgba(245,158,11,0.12);border:1px solid var(--wait);color:#fde68a;padding:8px 10px;border-radius:8px;font-size:0.78rem;margin-top:8px;}
+.grid-2{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px;}
+.grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px;}
+.box{background:var(--elev);padding:8px;border-radius:8px;font-size:0.8rem;text-align:center;}
+.box span{display:block;color:var(--muted);font-size:0.68rem;margin-bottom:2px;}
+.chart-wrap{height:240px;background:#0e1422;border-radius:10px;overflow:hidden;margin-top:8px;}
 #chart{width:100%;height:100%;}
-.err{color:var(--down);text-align:center;padding:8px;font-size:0.82rem;}
+table{width:100%;border-collapse:collapse;font-size:0.75rem;margin-top:8px;}
+th,td{padding:6px;border-bottom:1px solid var(--border);text-align:left;}
+th{color:var(--muted);}
 .hidden{display:none!important;}
 </style>
 </head>
 <body>
 <header class="header">
   <div class="brand">TradeSense <span>AI Pro</span></div>
-  <div style="display:flex;align-items:center;gap:8px;">
-    <button id="sndBtn" style="background:#1b2438;color:#94a3b8;border:1px solid #24304a;padding:4px 8px;border-radius:6px;font-size:0.75rem;font-weight:700;cursor:pointer;">🔇 OFF</button>
-    <div class="live-dot">● LIVE</div>
+  <div class="row" style="gap:6px;">
+    <button id="sndBtn" style="padding:4px 8px;font-size:0.74rem;">🔇 OFF</button>
+    <div id="liveBadge" class="status-pill st-err">● CONNECTING</div>
   </div>
 </header>
+
 <main class="container">
-  <section class="card controls">
-    <select id="pairSelect">
-      <option value="BTC/USDT">BTC/USDT (24/7 Live)</option>
-      <option value="ETH/USDT">ETH/USDT (24/7 Live)</option>
-      <option value="BNB/USDT">BNB/USDT (24/7 Live)</option>
-      <option value="SOL/USDT">SOL/USDT (24/7 Live)</option>
-      <option value="XRP/USDT">XRP/USDT (24/7 Live)</option>
-      <option value="DOGE/USDT">DOGE/USDT (24/7 Live)</option>
-      <option value="LTC/USDT">LTC/USDT (24/7 Live)</option>
-      <option value="TRX/USDT">TRX/USDT (24/7 Live)</option>
-      <option value="XAU/USD (Gold)">XAU/USD — Gold (Mon-Fri)</option>
-      <option value="EUR/USD">EUR/USD (Mon-Fri)</option>
-      <option value="GBP/USD">GBP/USD (Mon-Fri)</option>
-      <option value="USD/JPY">USD/JPY (Mon-Fri)</option>
-      <option value="AUD/USD">AUD/USD (Mon-Fri)</option>
-      <option value="USD/CAD">USD/CAD (Mon-Fri)</option>
-      <option value="EUR/GBP">EUR/GBP (Mon-Fri)</option>
-      <option value="EUR/JPY">EUR/JPY (Mon-Fri)</option>
-      <option value="GBP/JPY">GBP/JPY (Mon-Fri)</option>
-      <option value="USD/CHF">USD/CHF (Mon-Fri)</option>
-    </select>
-    <div class="tf-row">
-      <button class="tf-btn active" data-tf="1m">1m</button>
+  <section class="card">
+    <div class="row">
+      <select id="pairSelect">
+        <option value="BTC/USDT">BTC/USDT (Binance Spot 24/7)</option>
+        <option value="ETH/USDT">ETH/USDT (Binance Spot 24/7)</option>
+        <option value="BNB/USDT">BNB/USDT (Binance Spot 24/7)</option>
+        <option value="SOL/USDT">SOL/USDT (Binance Spot 24/7)</option>
+        <option value="XRP/USDT">XRP/USDT (Binance Spot 24/7)</option>
+        <option value="DOGE/USDT">DOGE/USDT (Binance Spot 24/7)</option>
+        <option value="LTC/USDT">LTC/USDT (Binance Spot 24/7)</option>
+        <option value="TRX/USDT">TRX/USDT (Binance Spot 24/7)</option>
+        <option value="GC=F (Gold Futures)">GC=F — Gold Futures (Not Spot XAU)</option>
+        <option value="EUR/USD">EUR/USD (Forex Mon-Fri)</option>
+        <option value="GBP/USD">GBP/USD (Forex Mon-Fri)</option>
+        <option value="USD/JPY">USD/JPY (Forex Mon-Fri)</option>
+        <option value="AUD/USD">AUD/USD (Forex Mon-Fri)</option>
+        <option value="USD/CAD">USD/CAD (Forex Mon-Fri)</option>
+        <option value="EUR/GBP">EUR/GBP (Forex Mon-Fri)</option>
+        <option value="EUR/JPY">EUR/JPY (Forex Mon-Fri)</option>
+        <option value="GBP/JPY">GBP/JPY (Forex Mon-Fri)</option>
+        <option value="USD/CHF">USD/CHF (Forex Mon-Fri)</option>
+      </select>
+      <button id="refBtn" class="btn-green">🔄</button>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <span style="font-size:0.75rem;color:#94a3b8;">Chart TF:</span>
+      <button class="tf-btn btn-active" data-tf="1m">1m</button>
       <button class="tf-btn" data-tf="5m">5m</button>
       <button class="tf-btn" data-tf="15m">15m</button>
-      <button id="refBtn" class="tf-btn" style="background:#10b981;color:#fff;border-color:#10b981;">🔄</button>
+      <span style="font-size:0.75rem;color:#94a3b8;margin-left:6px;">Expiry:</span>
+      <button class="exp-btn btn-active" data-exp="1m">1m</button>
+      <button class="exp-btn" data-exp="2m">2m</button>
+      <button class="exp-btn" data-exp="3m">3m</button>
+      <button class="exp-btn" data-exp="5m">5m</button>
     </div>
+    <div class="meta-line" id="sourceLine">Data Source: -- • Last Update: --</div>
   </section>
 
   <section class="card">
     <div id="sigBox" class="sig-box sig-WAIT">
-      <div style="font-size:0.7rem;color:#94a3b8;">80%+ CONFIRMATION ENGINE</div>
+      <div style="font-size:0.72rem;color:#94a3b8;">CLOSED-CANDLE SIGNAL (NOT GUARANTEED WIN PROBABILITY)</div>
       <div id="sigText" class="sig-main">WAIT ⏸</div>
-      <div class="conf-row">
-        <span style="color:#10b981;">UP: <span id="upPct">0</span>%</span>
-        <span style="color:#ef4444;">DOWN: <span id="dnPct">0</span>%</span>
-      </div>
-      <div id="sigReason" class="sig-sub">অ্যানালাইসিস হচ্ছে...</div>
+      <div style="font-size:0.84rem;font-weight:700;">Technical Score: <span id="techScore">0</span>/100 • Bias: <span id="biasText">NEUTRAL</span></div>
+      <div id="sigReasons" class="meta-line" style="color:#f1f5f9;margin-top:6px;">Loading analysis...</div>
+      <div id="closedMeta" class="meta-line">Closed Candle Ref: --</div>
     </div>
-    <div class="ind-grid">
-      <div class="ind-item"><span>Support Zone</span><strong id="supVal" style="color:#10b981;">--</strong></div>
-      <div class="ind-item"><span>Resistance Zone</span><strong id="resVal" style="color:#ef4444;">--</strong></div>
-      <div class="ind-item"><span>RSI (14)</span><strong id="rsiVal">--</strong></div>
-      <div class="ind-item"><span>MACD Trend</span><strong id="macdVal">--</strong></div>
+    <div id="warnBox" class="warn-box hidden"></div>
+
+    <div class="grid-3">
+      <div class="box"><span>Trend Score</span><strong id="scTrend">--</strong></div>
+      <div class="box"><span>Momentum</span><strong id="scMom">--</strong></div>
+      <div class="box"><span>Price Action</span><strong id="scPa">--</strong></div>
+      <div class="box"><span>Volatility</span><strong id="scVol">--</strong></div>
+      <div class="box"><span>MTF Score</span><strong id="scMtf">--</strong></div>
+      <div class="box"><span>Data Quality</span><strong id="scDq">--</strong></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="box"><span>Market Condition</span><strong id="mktCond">--</strong></div>
+      <div class="box"><span>Volatility Status</span><strong id="volStat">--</strong></div>
+      <div class="box"><span>MTF (Short / Med / High)</span><strong id="mtfStr">--</strong></div>
+      <div class="box"><span>MTF Agreement</span><strong id="mtfAgr">--</strong></div>
     </div>
   </section>
 
   <section class="card">
-    <div class="price-bar">
-      <span>Live Price: <strong id="livePrice" style="color:#38bdf8;">--</strong></span>
-      <span id="updateTime" style="color:#94a3b8;font-size:0.75rem;">--</span>
+    <div class="row" style="justify-content:space-between;font-size:0.84rem;">
+      <span>Live Forming Price: <strong id="livePrice" style="color:#38bdf8;">--</strong></span>
+      <span>Closed Signal Price: <strong id="closedPrice" style="color:#10b981;">--</strong></span>
     </div>
-    <div id="errBox" class="err hidden"></div>
     <div class="chart-wrap"><div id="chart"></div></div>
+    <div class="grid-3">
+      <div class="box"><span>Support</span><strong id="supVal" style="color:#10b981;">--</strong></div>
+      <div class="box"><span>Resistance</span><strong id="resVal" style="color:#ef4444;">--</strong></div>
+      <div class="box"><span>Structure</span><strong id="strVal">--</strong></div>
+      <div class="box"><span>RSI / StochRSI</span><strong id="rsiVal">--</strong></div>
+      <div class="box"><span>ADX / ATR</span><strong id="adxVal">--</strong></div>
+      <div class="box"><span>VWAP / MACD</span><strong id="vwapVal">--</strong></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between;">
+      <strong style="font-size:0.9rem;">Historical Walk-Forward Backtest</strong>
+      <button id="btBtn" class="btn-active">Run Backtest</button>
+    </div>
+    <div id="btOut" class="meta-line" style="margin-top:8px;">Click "Run Backtest" to evaluate chronological In-Sample & Out-of-Sample accuracy for current asset/TF/expiry.</div>
+  </section>
+
+  <section class="card">
+    <strong style="font-size:0.9rem;">Recent Signal History (Auto-Evaluated)</strong>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>Asset</th><th>Dir</th><th>TF/Exp</th><th>Entry</th><th>Exit</th><th>Score</th><th>Result</th></tr></thead>
+        <tbody id="histBody"><tr><td colspan="7" style="color:#94a3b8;">No directional signals recorded yet.</td></tr></tbody>
+      </table>
+    </div>
   </section>
 </main>
+
 <script>
-let pair=localStorage.getItem("ts_pair")||"BTC/USDT", tf=localStorage.getItem("ts_tf")||"1m", chart, series, timer;
-let soundOn=false, lastAlertKey="", audioCtx=null;
+let pair=localStorage.getItem("ts_pair")||"BTC/USDT";
+let tf=localStorage.getItem("ts_tf")||"1m";
+let exp=localStorage.getItem("ts_exp")||"1m";
+let chart, series, timer, soundOn=false, lastAlertKey="", audioCtx=null;
+
 function playBeep(type){
   try{
     if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)();
-    const osc=audioCtx.createOscillator(), gain=audioCtx.createGain();
+    const osc=audioCtx.createOscillator(), g=audioCtx.createGain();
     osc.type="sine"; osc.frequency.value=type==="UP"?880:440;
-    gain.gain.setValueAtTime(0.25, audioCtx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime+0.4);
-    osc.connect(gain); gain.connect(audioCtx.destination);
-    osc.start(); osc.stop(audioCtx.currentTime+0.4);
+    g.gain.setValueAtTime(0.25, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime+0.35);
+    osc.connect(g); g.connect(audioCtx.destination);
+    osc.start(); osc.stop(audioCtx.currentTime+0.35);
   }catch(e){}
 }
+
+function initChart(){
+  if(chart) return;
+  const el=document.getElementById("chart");
+  chart=LightweightCharts.createChart(el,{
+    layout:{background:{color:"#0e1422"},textColor:"#94a3b8"},
+    grid:{vertLines:{color:"rgba(36,48,74,0.35)"},horzLines:{color:"rgba(36,48,74,0.35)"}},
+    timeScale:{timeVisible:true},width:el.clientWidth,height:el.clientHeight
+  });
+  series=chart.addCandlestickSeries({upColor:"#10b981",downColor:"#ef4444",borderUpColor:"#10b981",borderDownColor:"#ef4444",wickUpColor:"#10b981",wickDownColor:"#ef4444"});
+  new ResizeObserver(()=>chart.applyOptions({width:el.clientWidth,height:el.clientHeight})).observe(el);
+}
+
+async function loadData(){
+  try{
+    const res=await fetch(`/api/market-data?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}&expiry=${encodeURIComponent(exp)}`);
+    const data=await res.json();
+    if(!res.ok) throw new Error(data.error||"Data unavailable");
+
+    const badge=document.getElementById("liveBadge");
+    badge.textContent="● LIVE DATA"; badge.className="status-pill st-live";
+    document.getElementById("sourceLine").textContent=`Source: ${data.meta.source} • Updated: ${new Date().toLocaleTimeString()}`;
+
+    initChart();
+    series.setData(data.candles);
+    document.getElementById("livePrice").textContent=data.live_price;
+    document.getElementById("closedPrice").textContent=data.analysis.closed_candle_price;
+
+    const a=data.analysis;
+    const box=document.getElementById("sigBox");
+    box.className="sig-box sig-"+a.signal;
+    document.getElementById("sigText").textContent=a.signal==="UP"?"UP (CALL) ▲":a.signal==="DOWN"?"DOWN (PUT) ▼":"WAIT (NO TRADE) ⏸";
+    document.getElementById("techScore").textContent=a.technical_score;
+    document.getElementById("biasText").textContent=a.direction_bias;
+    document.getElementById("sigReasons").textContent=a.reasons.join(" • ");
+    document.getElementById("closedMeta").textContent=`Closed Candle: ${new Date(a.closed_candle_time*1000).toLocaleTimeString()} • Horizon: ${exp} Expiry`;
+
+    const wb=document.getElementById("warnBox");
+    if(a.warnings && a.warnings.length){
+      wb.textContent="⚠️ "+a.warnings.join(" | "); wb.classList.remove("hidden");
+    }else{ wb.classList.add("hidden"); }
+
+    const s=a.sub_scores;
+    document.getElementById("scTrend").textContent=s.trend+"/100";
+    document.getElementById("scMom").textContent=s.momentum+"/100";
+    document.getElementById("scPa").textContent=s.price_action+"/100";
+    document.getElementById("scVol").textContent=s.volatility+"/100";
+    document.getElementById("scMtf").textContent=s.mtf+"/100";
+    document.getElementById("scDq").textContent=s.data_quality+"/100";
+
+    document.getElementById("mktCond").textContent=a.market_condition;
+    document.getElementById("volStat").textContent=a.volatility_status;
+    document.getElementById("mtfStr").textContent=`${data.mtf.short} / ${data.mtf.medium} / ${data.mtf.higher}`;
+    document.getElementById("mtfAgr").textContent=a.mtf_agreement;
+
+    const ind=a.indicators;
+    document.getElementById("supVal").textContent=ind.support;
+    document.getElementById("resVal").textContent=ind.resistance;
+    document.getElementById("strVal").textContent=ind.structure;
+    document.getElementById("rsiVal").textContent=`${ind.rsi} / ${ind.stoch_rsi}`;
+    document.getElementById("adxVal").textContent=`${ind.adx} / ${ind.atr}`;
+    document.getElementById("vwapVal").textContent=`${ind.vwap} / ${ind.macd}`;
+
+    if(soundOn && (a.signal==="UP" || a.signal==="DOWN")){
+      const k=`${pair}_${tf}_${exp}_${a.closed_candle_time}_${a.signal}`;
+      if(k!==lastAlertKey){ lastAlertKey=k; playBeep(a.signal); }
+    }
+    renderHistory(data.history||[]);
+  }catch(e){
+    const badge=document.getElementById("liveBadge");
+    badge.textContent="● UNAVAILABLE"; badge.className="status-pill st-err";
+    const box=document.getElementById("sigBox");
+    box.className="sig-box sig-UNAVAILABLE";
+    document.getElementById("sigText").textContent="DATA UNAVAILABLE";
+    document.getElementById("sigReasons").textContent=e.message;
+  }
+}
+
+function renderHistory(list){
+  const tb=document.getElementById("histBody");
+  if(!list.length){ tb.innerHTML='<tr><td colspan="7" style="color:#94a3b8;">No directional signals recorded yet.</td></tr>'; return; }
+  tb.innerHTML=list.slice(0,15).map(h=>{
+    const col=h.outcome==="WIN"?"#10b981":h.outcome==="LOSS"?"#ef4444":"#f59e0b";
+    return `<tr><td>${h.asset}</td><td>${h.direction}</td><td>${h.timeframe}/${h.expiry}</td><td>${h.entry_price}</td><td>${h.exit_price??"--"}</td><td>${h.score}</td><td style="color:${col};font-weight:700;">${h.outcome}</td></tr>`;
+  }).join("");
+}
+
+document.getElementById("btBtn").addEventListener("click",async()=>{
+  const out=document.getElementById("btOut");
+  out.textContent="Running chronological walk-forward backtest...";
+  try{
+    const res=await fetch(`/api/backtest?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}&expiry=${encodeURIComponent(exp)}`);
+    const d=await res.json();
+    if(!res.ok) throw new Error(d.error||"Backtest failed");
+    const oos=d.out_of_sample, ins=d.in_sample;
+    out.innerHTML=`
+      <div class="grid-2" style="margin-bottom:6px;">
+        <div class="box"><span>Out-of-Sample Win Rate (${oos.total_signals} sigs)</span><strong>${oos.win_rate}% (Break-even: ${d.break_even_win_rate}%)</strong></div>
+        <div class="box"><span>In-Sample Win Rate (${ins.total_signals} sigs)</span><strong>${ins.win_rate}%</strong></div>
+        <div class="box"><span>OOS UP / DOWN Accuracy</span><strong>${oos.up_accuracy}% / ${oos.down_accuracy}%</strong></div>
+        <div class="box"><span>OOS WAIT % / Max Loss Streak</span><strong>${oos.wait_pct}% / ${oos.max_losing_streak}</strong></div>
+      </div>
+      <div style="color:#fde68a;font-size:0.72rem;">⚠️ ${d.note}</div>`;
+  }catch(e){ out.textContent="Error: "+e.message; }
+});
+
 document.getElementById("sndBtn").addEventListener("click",()=>{
   soundOn=!soundOn;
   const b=document.getElementById("sndBtn");
@@ -542,105 +1109,128 @@ document.getElementById("sndBtn").addEventListener("click",()=>{
   b.style.color=soundOn?"#10b981":"#94a3b8";
   if(soundOn) playBeep("UP");
 });
-function initChart(){
-  if(chart) return;
-  const el=document.getElementById("chart");
-  chart=LightweightCharts.createChart(el,{layout:{background:{color:"#0e1422"},textColor:"#94a3b8"},grid:{vertLines:{color:"rgba(36,48,74,0.35)"},horzLines:{color:"rgba(36,48,74,0.35)"}},timeScale:{timeVisible:true},width:el.clientWidth,height:el.clientHeight});
-  series=chart.addCandlestickSeries({upColor:"#10b981",downColor:"#ef4444",borderUpColor:"#10b981",borderDownColor:"#ef4444",wickUpColor:"#10b981",wickDownColor:"#ef4444"});
-  new ResizeObserver(()=>chart.applyOptions({width:el.clientWidth,height:el.clientHeight})).observe(el);
-}
-async function loadData(){
-  try{
-    const res=await fetch(`/api/market-data?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}`);
-    const data=await res.json();
-    if(!res.ok) throw new Error(data.error||"Data error");
-    document.getElementById("errBox").classList.add("hidden");
-    initChart();
-    series.setData(data.candles);
-    const last=data.candles[data.candles.length-1];
-    document.getElementById("livePrice").textContent=last.close;
-    document.getElementById("updateTime").textContent=new Date().toLocaleTimeString();
 
-    const a=data.analysis;
-    const box=document.getElementById("sigBox");
-    box.className="sig-box sig-"+a.signal;
-    document.getElementById("sigText").textContent=a.signal==="UP"?"UP (CALL) ▲ "+a.confidence+"%":a.signal==="DOWN"?"DOWN (PUT) ▼ "+a.confidence+"%":"WAIT ⏸";
-    document.getElementById("upPct").textContent=a.up_score;
-    document.getElementById("dnPct").textContent=a.down_score;
-    document.getElementById("sigReason").textContent=a.reasons.join(" • ")||"৮০% কনফার্মেশনের জন্য অপেক্ষা করুন";
-    document.getElementById("supVal").textContent=a.support;
-    document.getElementById("resVal").textContent=a.resistance;
-    document.getElementById("rsiVal").textContent=a.rsi;
-    document.getElementById("macdVal").textContent=a.macd;
-    if(soundOn && (a.signal==="UP" || a.signal==="DOWN")){
-      const alertKey=pair+"_"+tf+"_"+last.time+"_"+a.signal;
-      if(alertKey!==lastAlertKey){ lastAlertKey=alertKey; playBeep(a.signal); }
-    }
-  }catch(e){
-    document.getElementById("errBox").textContent=e.message;
-    document.getElementById("errBox").classList.remove("hidden");
-  }
-}
-function startLoop(){
-  clearInterval(timer);
-  loadData();
-  timer=setInterval(loadData, 3000);
-}
 const pairEl=document.getElementById("pairSelect");
-pairEl.value=pair;
+if([...pairEl.options].some(o=>o.value===pair)) pairEl.value=pair; else pair=pairEl.value;
 pairEl.addEventListener("change",e=>{pair=e.target.value;localStorage.setItem("ts_pair",pair);startLoop();});
-document.querySelectorAll(".tf-btn[data-tf]").forEach(b=>{
-  if(b.dataset.tf===tf){document.querySelectorAll(".tf-btn[data-tf]").forEach(x=>x.classList.remove("active"));b.classList.add("active");}
+
+document.querySelectorAll(".tf-btn").forEach(b=>{
+  if(b.dataset.tf===tf){document.querySelectorAll(".tf-btn").forEach(x=>x.classList.remove("btn-active"));b.classList.add("btn-active");}
   b.addEventListener("click",()=>{
-    document.querySelectorAll(".tf-btn[data-tf]").forEach(x=>x.classList.remove("active"));
-    b.classList.add("active"); tf=b.dataset.tf; localStorage.setItem("ts_tf",tf); startLoop();
+    document.querySelectorAll(".tf-btn").forEach(x=>x.classList.remove("btn-active"));
+    b.classList.add("btn-active"); tf=b.dataset.tf; localStorage.setItem("ts_tf",tf); startLoop();
   });
 });
-document.getElementById("refBtn").addEventListener("click",async()=>{
-  const btn=document.getElementById("refBtn");
-  btn.textContent="⏳"; await loadData(); btn.textContent="🔄";
+
+document.querySelectorAll(".exp-btn").forEach(b=>{
+  if(b.dataset.exp===exp){document.querySelectorAll(".exp-btn").forEach(x=>x.classList.remove("btn-active"));b.classList.add("btn-active");}
+  b.addEventListener("click",()=>{
+    document.querySelectorAll(".exp-btn").forEach(x=>x.classList.remove("btn-active"));
+    b.classList.add("btn-active"); exp=b.dataset.exp; localStorage.setItem("ts_exp",exp); startLoop();
+  });
 });
+
+document.getElementById("refBtn").addEventListener("click",async()=>{
+  const b=document.getElementById("refBtn"); b.textContent="⏳"; await loadData(); b.textContent="🔄";
+});
+
+function startLoop(){ clearInterval(timer); loadData(); timer=setInterval(loadData, 5000); }
 startLoop();
 </script>
 </body>
 </html>"""
 
 
+# ==============================================================================
+# HTTP SERVER HANDLER
+# ==============================================================================
 class Handler(BaseHTTPRequestHandler):
+    def send_json(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+
         if parsed.path == "/":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(HTML_PAGE.encode("utf-8"))
-        elif parsed.path == "/api/market-data":
-            qs = parse_qs(parsed.query)
+            return
+
+        if parsed.path == "/api/market-data":
             pair = qs.get("pair", ["BTC/USDT"])[0]
             interval = qs.get("interval", ["1m"])[0]
+            expiry = qs.get("expiry", ["1m"])[0]
+            if pair not in CRYPTO_PAIRS and pair not in FOREX_PAIRS:
+                return self.send_json(400, {"error": "Invalid trading pair."})
+            if interval not in VALID_TIMEFRAMES or expiry not in VALID_EXPIRIES:
+                return self.send_json(400, {"error": "Invalid timeframe or expiry."})
             try:
-                candles = get_candles(pair, interval)
-                htf_trend = get_htf_trend(pair, interval)
-                analysis = analyze_candles(candles, htf_trend)
-                news_alert = check_high_impact_news(pair)
-                if news_alert:
-                    analysis["signal"] = "WAIT"
-                    analysis["reasons"].insert(0, f"⚠️ High Impact News: {news_alert}")
-                body = json.dumps({"pair": pair, "interval": interval, "candles": candles, "analysis": analysis}).encode("utf-8")
-                self.send_response(200)
+                candles, meta = get_candles(pair, interval, limit=120)
+                live_price = candles[-1]["close"]
+                closed = candles[:-1]
+
+                # Multi-Timeframe (Completed candles only)
+                tf_s, tf_m, tf_h = MTF_MAP[interval]
+                mtf_trends = {"short": get_tf_trend_direction(closed), "medium": "NEUTRAL", "higher": "NEUTRAL"}
+                try:
+                    c_m, _ = get_candles(pair, tf_m, limit=80)
+                    mtf_trends["medium"] = get_tf_trend_direction(c_m[:-1])
+                except Exception:
+                    pass
+                try:
+                    c_h, _ = get_candles(pair, tf_h, limit=80)
+                    mtf_trends["higher"] = get_tf_trend_direction(c_h[:-1])
+                except Exception:
+                    pass
+
+                news_info = check_news_risk(pair, blackout_mins=15)
+                analysis = evaluate_closed_candles(closed, meta, expiry=expiry, mtf_trends=mtf_trends, news_info=news_info)
+                record_and_evaluate_history(pair, interval, expiry, analysis, closed, meta)
+
+                return self.send_json(
+                    200,
+                    {
+                        "pair": pair,
+                        "interval": interval,
+                        "expiry": expiry,
+                        "meta": meta,
+                        "live_price": live_price,
+                        "candles": candles[-90:],
+                        "mtf": mtf_trends,
+                        "analysis": analysis,
+                        "history": SIGNAL_HISTORY[:20],
+                    },
+                )
             except Exception as e:
-                body = json.dumps({"error": str(e)}).encode("utf-8")
-                self.send_response(503)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
+                return self.send_json(503, {"error": str(e)})
+
+        if parsed.path == "/api/backtest":
+            pair = qs.get("pair", ["BTC/USDT"])[0]
+            interval = qs.get("interval", ["1m"])[0]
+            expiry = qs.get("expiry", ["1m"])[0]
+            if pair not in CRYPTO_PAIRS and pair not in FOREX_PAIRS:
+                return self.send_json(400, {"error": "Invalid trading pair."})
+            if interval not in VALID_TIMEFRAMES or expiry not in VALID_EXPIRIES:
+                return self.send_json(400, {"error": "Invalid timeframe or expiry."})
+            try:
+                result = run_backtest(pair, interval, expiry, payout_pct=82.0)
+                return self.send_json(200, result)
+            except Exception as e:
+                return self.send_json(503, {"error": str(e)})
+
+        self.send_response(404)
+        self.end_headers()
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
-    print(f"TradeSense AI Pro running on port {port}")
+    print(f"TradeSense AI Pro v2 running on port {port}")
     HTTPServer(("0.0.0.0", port), Handler).serve_forever()
