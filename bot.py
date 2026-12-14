@@ -201,21 +201,60 @@ def analyze_candles(candles, htf_trend="NEUTRAL"):
             down_score += 15
             reasons.append("MACD Bearish Cross")
 
-    # 6. Candle Pattern / Price Action (10 pts)
+    # 6. Advanced Price Action, Pullback & Breakout (Step 2)
     body = abs(last["close"] - last["open"])
     prev_body = abs(prev["close"] - prev["open"])
-    if last["close"] > last["open"]:
-        if prev["close"] < prev["open"] and body > prev_body:
-            up_score += 10
-            reasons.append("Bullish Engulfing Candle")
-        elif last["close"] > prev["close"]:
-            up_score += 8
-    elif last["close"] < last["open"]:
-        if prev["close"] > prev["open"] and body > prev_body:
-            down_score += 10
-            reasons.append("Bearish Engulfing Candle")
-        elif last["close"] < prev["close"]:
-            down_score += 8
+    c_range = last["high"] - last["low"]
+    upper_wick = last["high"] - max(last["open"], last["close"])
+    lower_wick = min(last["open"], last["close"]) - last["low"]
+
+    # 6a. Candlestick Patterns (Pin Bar, Hammer, Shooting Star, Doji, Engulfing)
+    if c_range > 0:
+        if body <= c_range * 0.15:
+            up_score = max(0, up_score - 10)
+            down_score = max(0, down_score - 10)
+            reasons.append("Doji Candle (Wait)")
+        elif lower_wick >= body * 2.0 and upper_wick <= body * 0.6:
+            up_score += 15
+            reasons.append("Hammer / Bullish Pin Bar ▲")
+        elif upper_wick >= body * 2.0 and lower_wick <= body * 0.6:
+            down_score += 15
+            reasons.append("Shooting Star / Bearish Pin ▼")
+        elif last["close"] > last["open"]:
+            if prev["close"] < prev["open"] and body > prev_body:
+                up_score += 12
+                reasons.append("Bullish Engulfing ▲")
+            elif last["close"] > prev["close"]:
+                up_score += 6
+        elif last["close"] < last["open"]:
+            if prev["close"] > prev["open"] and body > prev_body:
+                down_score += 12
+                reasons.append("Bearish Engulfing ▼")
+            elif last["close"] < prev["close"]:
+                down_score += 6
+
+    # 6b. Zone Breakout vs Bounce Check (Last 24 candles)
+    if len(candles) >= 26 and c_range > 0:
+        prev_res = max(c["high"] for c in candles[-25:-1])
+        prev_sup = min(c["low"] for c in candles[-25:-1])
+        if last["close"] > prev_res and body >= c_range * 0.55:
+            up_score += 15
+            down_score = max(0, down_score - 15)
+            reasons.append("Resistance Breakout ▲")
+        elif last["close"] < prev_sup and body >= c_range * 0.55:
+            down_score += 15
+            up_score = max(0, up_score - 15)
+            reasons.append("Support Breakout ▼")
+
+    # 6c. Pullback / Exhaustion Filter (4 consecutive same-color candles)
+    if len(candles) >= 4:
+        last4 = candles[-4:]
+        if all(c["close"] > c["open"] for c in last4):
+            up_score = max(0, up_score - 15)
+            reasons.append("4 Green Candles (Pullback Risk)")
+        elif all(c["close"] < c["open"] for c in last4):
+            down_score = max(0, down_score - 15)
+            reasons.append("4 Red Candles (Pullback Risk)")
     # 7. Multi-Timeframe (MTF) Trend Filter
     # 7. Multi-Timeframe (MTF) Smart Confirmation Filter
     if up_score > down_score and up_score >= 60:
