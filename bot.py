@@ -310,7 +310,7 @@ def analyze_candles(candles, htf_trend="NEUTRAL"):
         "support": support,
         "resistance": resistance,
         "macd": "Bullish" if (macd_hist and macd_hist > 0) else "Bearish" if (macd_hist and macd_hist < 0) else "Neutral",
-        "reasons": reasons[:4],
+        "reasons": reasons[:6],
     }
 
 
