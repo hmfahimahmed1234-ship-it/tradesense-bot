@@ -416,6 +416,7 @@ select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--bo
       <button class="tf-btn active" data-tf="1m">1m</button>
       <button class="tf-btn" data-tf="5m">5m</button>
       <button class="tf-btn" data-tf="15m">15m</button>
+      <button id="refBtn" class="tf-btn" style="background:#10b981;color:#fff;border-color:#10b981;">🔄</button>
     </div>
   </section>
 
@@ -447,7 +448,7 @@ select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--bo
   </section>
 </main>
 <script>
-let pair="BTC/USDT", tf="1m", chart, series, timer;
+let pair=localStorage.getItem("ts_pair")||"BTC/USDT", tf=localStorage.getItem("ts_tf")||"1m", chart, series, timer;
 function initChart(){
   if(chart) return;
   const el=document.getElementById("chart");
@@ -488,11 +489,20 @@ function startLoop(){
   loadData();
   timer=setInterval(loadData, 3000);
 }
-document.getElementById("pairSelect").addEventListener("change",e=>{pair=e.target.value;startLoop();});
-document.querySelectorAll(".tf-btn").forEach(b=>b.addEventListener("click",()=>{
-  document.querySelectorAll(".tf-btn").forEach(x=>x.classList.remove("active"));
-  b.classList.add("active"); tf=b.dataset.tf; startLoop();
-}));
+const pairEl=document.getElementById("pairSelect");
+pairEl.value=pair;
+pairEl.addEventListener("change",e=>{pair=e.target.value;localStorage.setItem("ts_pair",pair);startLoop();});
+document.querySelectorAll(".tf-btn[data-tf]").forEach(b=>{
+  if(b.dataset.tf===tf){document.querySelectorAll(".tf-btn[data-tf]").forEach(x=>x.classList.remove("active"));b.classList.add("active");}
+  b.addEventListener("click",()=>{
+    document.querySelectorAll(".tf-btn[data-tf]").forEach(x=>x.classList.remove("active"));
+    b.classList.add("active"); tf=b.dataset.tf; localStorage.setItem("ts_tf",tf); startLoop();
+  });
+});
+document.getElementById("refBtn").addEventListener("click",async()=>{
+  const btn=document.getElementById("refBtn");
+  btn.textContent="⏳"; await loadData(); btn.textContent="🔄";
+});
 startLoop();
 </script>
 </body>
