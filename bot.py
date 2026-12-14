@@ -87,10 +87,17 @@ def calc_bollinger(closes, period=20, mult=2.0):
 
 def calc_support_resistance(candles, lookback=60):
     recent = candles[-lookback:] if len(candles) >= lookback else candles
-    highs = [c["high"] for c in recent]
-    lows = [c["low"] for c in recent]
-    resistance = max(highs)
-    support = min(lows)
+    swing_highs = []
+    swing_lows = []
+    for i in range(2, len(recent) - 2):
+        h = recent[i]["high"]
+        l = recent[i]["low"]
+        if h > recent[i-1]["high"] and h > recent[i-2]["high"] and h > recent[i+1]["high"] and h > recent[i+2]["high"]:
+            swing_highs.append(h)
+        if l < recent[i-1]["low"] and l < recent[i-2]["low"] and l < recent[i+1]["low"] and l < recent[i+2]["low"]:
+            swing_lows.append(l)
+    resistance = max(swing_highs[-3:]) if swing_highs else max(c["high"] for c in recent)
+    support = min(swing_lows[-3:]) if swing_lows else min(c["low"] for c in recent)
     return round(support, 5), round(resistance, 5)
 
 
@@ -271,7 +278,22 @@ def analyze_candles(candles, htf_trend="NEUTRAL"):
             elif curr_vol < avg_vol * 0.5:
                 up_score = max(0, up_score - 8)
                 down_score = max(0, down_score - 8)
-                reasons.append("Low Volume (Weak Move)")        
+                reasons.append("Low Volume (Weak Move)")
+    # 6e. SMC Break of Structure (BOS) (Step 4)
+    if len(candles) >= 20:
+        recent_sw_h = []
+        recent_sw_l = []
+        for i in range(len(candles) - 18, len(candles) - 3):
+            if candles[i]["high"] > candles[i-1]["high"] and candles[i]["high"] > candles[i+1]["high"]:
+                recent_sw_h.append(candles[i]["high"])
+            if candles[i]["low"] < candles[i-1]["low"] and candles[i]["low"] < candles[i+1]["low"]:
+                recent_sw_l.append(candles[i]["low"])
+        if recent_sw_h and last["close"] > recent_sw_h[-1] and prev["close"] <= recent_sw_h[-1]:
+            up_score += 12
+            reasons.append("SMC Bullish BOS ▲")
+        elif recent_sw_l and last["close"] < recent_sw_l[-1] and prev["close"] >= recent_sw_l[-1]:
+            down_score += 12
+            reasons.append("SMC Bearish BOS ▼")            
     # 7. Multi-Timeframe (MTF) Trend Filter
     # 7. Multi-Timeframe (MTF) Smart Confirmation Filter
     if up_score > down_score and up_score >= 60:
