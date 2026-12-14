@@ -94,7 +94,25 @@ def calc_support_resistance(candles, lookback=60):
     return round(support, 5), round(resistance, 5)
 
 
-def analyze_candles(candles):
+def get_htf_trend(pair, interval):
+    htf_map = {"1m": "5m", "5m": "15m", "15m": "1h"}
+    htf = htf_map.get(interval, "5m")
+    try:
+        htf_candles = get_candles(pair, htf)
+        closes = [c["close"] for c in htf_candles]
+        ema9 = calc_ema_series(closes, 9)
+        ema21 = calc_ema_series(closes, 21)
+        if ema9 and ema21:
+            if ema9[-1] > ema21[-1]:
+                return "UP"
+            elif ema9[-1] < ema21[-1]:
+                return "DOWN"
+    except Exception:
+        pass
+    return "NEUTRAL"
+
+
+def analyze_candles(candles, htf_trend="NEUTRAL"):
     closes = [c["close"] for c in candles]
     last = candles[-1]
     prev = candles[-2]
@@ -198,7 +216,15 @@ def analyze_candles(candles):
             reasons.append("Bearish Engulfing Candle")
         elif last["close"] < prev["close"]:
             down_score += 8
-
+    # 7. Multi-Timeframe (MTF) Trend Filter
+    if htf_trend == "UP":
+        up_score += 10
+        down_score = max(0, down_score - 15)
+        reasons.insert(0, "Big Trend: UP ✓")
+    elif htf_trend == "DOWN":
+        down_score += 10
+        up_score = max(0, up_score - 15)
+        reasons.insert(0, "Big Trend: DOWN ✓")
     up_score = min(up_score, 100)
     down_score = min(down_score, 100)
 
@@ -441,7 +467,8 @@ class Handler(BaseHTTPRequestHandler):
             interval = qs.get("interval", ["1m"])[0]
             try:
                 candles = get_candles(pair, interval)
-                analysis = analyze_candles(candles)
+                htf_trend = get_htf_trend(pair, interval)
+                analysis = analyze_candles(candles, htf_trend)
                 body = json.dumps({"pair": pair, "interval": interval, "candles": candles, "analysis": analysis}).encode("utf-8")
                 self.send_response(200)
             except Exception as e:
