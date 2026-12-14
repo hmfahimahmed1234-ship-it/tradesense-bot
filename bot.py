@@ -1,5 +1,7 @@
 import json
 import math
+import time
+from datetime import datetime, timezone
 import os
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -335,7 +337,33 @@ def analyze_candles(candles, htf_trend="NEUTRAL"):
         "reasons": reasons[:6],
     }
 
+NEWS_CACHE = {"ts": 0, "data": []}
 
+def check_high_impact_news(pair):
+    now = time.time()
+    if now - NEWS_CACHE["ts"] > 3600:
+        try:
+            NEWS_CACHE["data"] = fetch_json("https://nfs.faireconomy.media/ff_calendar_thisweek.json")
+            NEWS_CACHE["ts"] = now
+        except Exception:
+            return None
+    currencies = []
+    for cur in ("USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF"):
+        if cur in pair:
+            currencies.append(cur)
+    if "USDT" in pair or "XAU" in pair:
+        if "USD" not in currencies:
+            currencies.append("USD")
+    now_dt = datetime.now(timezone.utc)
+    for ev in NEWS_CACHE["data"]:
+        if ev.get("impact") == "High" and ev.get("country") in currencies:
+            try:
+                ev_dt = datetime.fromisoformat(ev["date"]).astimezone(timezone.utc)
+                if abs((now_dt - ev_dt).total_seconds()) <= 900:
+                    return f"{ev.get('country')} - {ev.get('title', 'News')}"
+            except Exception:
+                continue
+    return None
 def fetch_json(url):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=10) as resp:
@@ -431,7 +459,10 @@ select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--bo
 <body>
 <header class="header">
   <div class="brand">TradeSense <span>AI Pro</span></div>
-  <div class="live-dot">● LIVE 80%+ MODE</div>
+  <div style="display:flex;align-items:center;gap:8px;">
+    <button id="sndBtn" style="background:#1b2438;color:#94a3b8;border:1px solid #24304a;padding:4px 8px;border-radius:6px;font-size:0.75rem;font-weight:700;cursor:pointer;">🔇 OFF</button>
+    <div class="live-dot">● LIVE</div>
+  </div>
 </header>
 <main class="container">
   <section class="card controls">
@@ -492,6 +523,25 @@ select{flex:1;background:var(--elev);color:var(--text);border:1px solid var(--bo
 </main>
 <script>
 let pair=localStorage.getItem("ts_pair")||"BTC/USDT", tf=localStorage.getItem("ts_tf")||"1m", chart, series, timer;
+let soundOn=false, lastAlertKey="", audioCtx=null;
+function playBeep(type){
+  try{
+    if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    const osc=audioCtx.createOscillator(), gain=audioCtx.createGain();
+    osc.type="sine"; osc.frequency.value=type==="UP"?880:440;
+    gain.gain.setValueAtTime(0.25, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime+0.4);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(); osc.stop(audioCtx.currentTime+0.4);
+  }catch(e){}
+}
+document.getElementById("sndBtn").addEventListener("click",()=>{
+  soundOn=!soundOn;
+  const b=document.getElementById("sndBtn");
+  b.textContent=soundOn?"🔊 ON":"🔇 OFF";
+  b.style.color=soundOn?"#10b981":"#94a3b8";
+  if(soundOn) playBeep("UP");
+});
 function initChart(){
   if(chart) return;
   const el=document.getElementById("chart");
@@ -522,6 +572,10 @@ async function loadData(){
     document.getElementById("resVal").textContent=a.resistance;
     document.getElementById("rsiVal").textContent=a.rsi;
     document.getElementById("macdVal").textContent=a.macd;
+    if(soundOn && (a.signal==="UP" || a.signal==="DOWN")){
+      const alertKey=pair+"_"+tf+"_"+last.time+"_"+a.signal;
+      if(alertKey!==lastAlertKey){ lastAlertKey=alertKey; playBeep(a.signal); }
+    }
   }catch(e){
     document.getElementById("errBox").textContent=e.message;
     document.getElementById("errBox").classList.remove("hidden");
@@ -568,6 +622,10 @@ class Handler(BaseHTTPRequestHandler):
                 candles = get_candles(pair, interval)
                 htf_trend = get_htf_trend(pair, interval)
                 analysis = analyze_candles(candles, htf_trend)
+                news_alert = check_high_impact_news(pair)
+                if news_alert:
+                    analysis["signal"] = "WAIT"
+                    analysis["reasons"].insert(0, f"⚠️ High Impact News: {news_alert}")
                 body = json.dumps({"pair": pair, "interval": interval, "candles": candles, "analysis": analysis}).encode("utf-8")
                 self.send_response(200)
             except Exception as e:
