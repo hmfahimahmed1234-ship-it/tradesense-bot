@@ -5,7 +5,7 @@ import sqlite3
 import time
 import urllib.request
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 # ==============================================================================
@@ -1177,7 +1177,7 @@ async function loadData(){
 
     const badge=document.getElementById("liveBadge");
     badge.textContent="● LIVE DATA"; badge.className="status-pill st-live";
-    document.getElementById("sourceLine").textContent=`Source: ${data.meta.source} • Updated: ${new Date().toLocaleTimeString()}`;
+    document.getElementById("sourceLine").textContent=`Source: ${data.meta.source} • Age: ${data.meta.data_age_sec ?? 0}s • Updated: ${new Date().toLocaleTimeString()}`;
 
     initChart();
     series.setData(data.candles);
@@ -1325,6 +1325,17 @@ startLoop();
 # ==============================================================================
 # HTTP SERVER HANDLER
 # ==============================================================================
+RATE_LIMIT = {}
+
+def is_rate_limited(ip, max_req=60, window=60):
+    now = time.time()
+    hits = [t for t in RATE_LIMIT.get(ip, []) if now - t < window]
+    if len(hits) >= max_req:
+        RATE_LIMIT[ip] = hits
+        return True
+    hits.append(now)
+    RATE_LIMIT[ip] = hits
+    return False
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, code, payload):
         body = json.dumps(payload).encode("utf-8")
@@ -1337,6 +1348,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
+        if parsed.path.startswith("/api/"):
+            client_ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
+            if is_rate_limited(client_ip):
+                return self.send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
 
         if parsed.path == "/":
             self.send_response(200)
@@ -1414,4 +1429,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
     print(f"TradeSense AI Pro v2 running on port {port}")
-    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
