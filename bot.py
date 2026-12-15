@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import sqlite3
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -44,8 +45,31 @@ MTF_MAP = {
 
 CANDLE_CACHE = {}
 NEWS_CACHE = {"ts": 0, "data": [], "ok": False, "error": "Not fetched yet"}
-SIGNAL_HISTORY = []
-MAX_HISTORY = 50
+DB_PATH = "signals.db"
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS signal_history (
+            id TEXT PRIMARY KEY,
+            asset TEXT,
+            direction TEXT,
+            signal_time INTEGER,
+            candle_close_time INTEGER,
+            timeframe TEXT,
+            expiry TEXT,
+            expiry_target_ts INTEGER,
+            entry_price REAL,
+            exit_price REAL,
+            score INTEGER,
+            source TEXT,
+            outcome TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
 
 
 # ==============================================================================
@@ -761,51 +785,83 @@ def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, 
 # ==============================================================================
 # SIGNAL HISTORY & AUTO-EVALUATION (APPEND-ONLY, NEVER MODIFIES EVALUATED)
 # ==============================================================================
-def record_and_evaluate_history(pair, interval, expiry, analysis, closed_candles, meta):
+def get_recent_history(limit=20):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT * FROM signal_history ORDER BY signal_time DESC LIMIT ?", (limit,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def record_and_evaluate_history(pair, interval, expiry, analysis, closed_candles, meta, live_price=None):
     now_ts = int(time.time())
     exp_secs = VALID_EXPIRIES.get(expiry, 1) * 60
     candle_ts = analysis["closed_candle_time"]
+    entry_ref = live_price if live_price is not None else analysis["closed_candle_price"]
 
-    # Record new directional signal once per closed candle
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+
+    # 1. Insert new directional signal (no duplicates)
     if analysis["signal"] in ("UP", "DOWN"):
         sig_id = f"{pair}_{interval}_{expiry}_{candle_ts}"
-        if not any(h["id"] == sig_id for h in SIGNAL_HISTORY):
-            SIGNAL_HISTORY.insert(
-                0,
-                {
-                    "id": sig_id,
-                    "asset": pair,
-                    "direction": analysis["signal"],
-                    "signal_time": now_ts,
-                    "candle_close_time": candle_ts,
-                    "timeframe": interval,
-                    "expiry": expiry,
-                    "expiry_target_ts": candle_ts + exp_secs,
-                    "entry_price": analysis["closed_candle_price"],
-                    "exit_price": None,
-                    "score": analysis["technical_score"],
-                    "source": meta["source"],
-                    "outcome": "PENDING",
-                },
-            )
-            if len(SIGNAL_HISTORY) > MAX_HISTORY:
-                SIGNAL_HISTORY.pop()
+        conn.execute(
+            """INSERT OR IGNORE INTO signal_history
+            (id, asset, direction, signal_time, candle_close_time, timeframe, expiry,
+             expiry_target_ts, entry_price, exit_price, score, source, outcome)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING')""",
+            (
+                sig_id, pair, analysis["signal"], now_ts, candle_ts, interval, expiry,
+                now_ts + exp_secs, entry_ref, analysis["technical_score"], meta["source"],
+            ),
+        )
 
-    # Evaluate PENDING signals for this asset once expiry horizon passes
-    for h in SIGNAL_HISTORY:
-        if h["outcome"] == "PENDING" and h["asset"] == pair and now_ts >= h["expiry_target_ts"] + 15:
-            # Find the first closed candle at or after expiry_target_ts
-            match = next((c for c in closed_candles if c["time"] >= h["expiry_target_ts"]), None)
-            if match:
-                h["exit_price"] = match["close"]
-                if match["close"] == h["entry_price"]:
-                    h["outcome"] = "TIE"
-                elif (h["direction"] == "UP" and match["close"] > h["entry_price"]) or (
-                    h["direction"] == "DOWN" and match["close"] < h["entry_price"]
-                ):
-                    h["outcome"] = "WIN"
-                else:
-                    h["outcome"] = "LOSS"
+    # 2. Evaluate PENDING signals for this asset (never modifies finalized rows)
+    pending = conn.execute(
+        "SELECT * FROM signal_history WHERE outcome = 'PENDING' AND asset = ?", (pair,)
+    ).fetchall()
+
+    eval_candles = closed_candles
+    if pending and interval != "1m":
+        try:
+            c1m, _ = get_candles(pair, "1m", limit=120)
+            eval_candles = [c for c in c1m if c.get("is_closed")] or c1m[:-1]
+        except Exception:
+            eval_candles = closed_candles
+
+    for row in pending:
+        target_ts = row["expiry_target_ts"]
+        if now_ts < target_ts + 15:
+            continue
+        # Find candle whose close_time is aligned with expiry target (within 65s)
+        match = next(
+            (c for c in eval_candles if abs(c.get("close_time", c["time"]) - target_ts) <= 65),
+            None,
+        )
+        if match:
+            exit_p = match["close"]
+            if exit_p == row["entry_price"]:
+                outcome = "TIE"
+            elif (row["direction"] == "UP" and exit_p > row["entry_price"]) or (
+                row["direction"] == "DOWN" and exit_p < row["entry_price"]
+            ):
+                outcome = "WIN"
+            else:
+                outcome = "LOSS"
+            conn.execute(
+                "UPDATE signal_history SET exit_price = ?, outcome = ? WHERE id = ? AND outcome = 'PENDING'",
+                (exit_p, outcome, row["id"]),
+            )
+        elif now_ts > target_ts + 300:
+            conn.execute(
+                "UPDATE signal_history SET outcome = 'UNVERIFIABLE' WHERE id = ? AND outcome = 'PENDING'",
+                (row["id"],),
+            )
+
+    conn.commit()
+    conn.close()
 
 
 # ==============================================================================
@@ -1260,7 +1316,7 @@ class Handler(BaseHTTPRequestHandler):
 
                 news_info = check_news_risk(pair, blackout_mins=15)
                 analysis = evaluate_closed_candles(closed, meta, expiry=expiry, mtf_trends=mtf_trends, news_info=news_info)
-                record_and_evaluate_history(pair, interval, expiry, analysis, closed, meta)
+                record_and_evaluate_history(pair, interval, expiry, analysis, closed, meta, live_price=live_price)
 
                 return self.send_json(
                     200,
@@ -1273,7 +1329,7 @@ class Handler(BaseHTTPRequestHandler):
                         "candles": candles[-90:],
                         "mtf": mtf_trends,
                         "analysis": analysis,
-                        "history": SIGNAL_HISTORY[:20],
+                        "history": get_recent_history(20),
                     },
                 )
             except Exception as e:
