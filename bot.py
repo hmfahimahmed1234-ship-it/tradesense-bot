@@ -867,8 +867,7 @@ def record_and_evaluate_history(pair, interval, expiry, analysis, closed_candles
 # ==============================================================================
 # WALK-FORWARD HISTORICAL BACKTESTING ENGINE (NO LOOK-AHEAD BIAS)
 # ==============================================================================
-
- def run_backtest(pair, interval, expiry, payout_pct=82.0):
+def run_backtest(pair, interval, expiry, payout_pct=82.0):
     candles, meta = get_candles(pair, interval, limit=360)
     closed = [c for c in candles if c.get("is_closed")] or candles[:-1]
     if len(closed) < 120:
