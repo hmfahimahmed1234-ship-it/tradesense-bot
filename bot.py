@@ -216,7 +216,7 @@ def calc_ema_series(values, period):
     return series
 
 
-def calc_rsi_series(closes, period=14):
+
 def calc_rsi_series(closes, period=14):
     if len(closes) <= period:
         return []
