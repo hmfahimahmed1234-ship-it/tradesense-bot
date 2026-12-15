@@ -416,7 +416,7 @@ def analyze_market_structure(candles):
 # ==============================================================================
 # NEWS FILTER (FOREX FACTORY WITH EXPLICIT WARNING ON FAILURE)
 # ==============================================================================
-def check_news_risk(pair, blackout_mins=15):
+
 def check_news_risk(pair, blackout_mins=15):
     now = time.time()
     fail_cooldown = 300  # 5 min retry cooldown on failure
