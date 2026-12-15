@@ -867,25 +867,47 @@ def record_and_evaluate_history(pair, interval, expiry, analysis, closed_candles
 # ==============================================================================
 # WALK-FORWARD HISTORICAL BACKTESTING ENGINE (NO LOOK-AHEAD BIAS)
 # ==============================================================================
-def run_backtest(pair, interval, expiry, payout_pct=82.0):
-    candles, meta = get_candles(pair, interval, limit=400)
-    closed = candles[:-1]
+
+ def run_backtest(pair, interval, expiry, payout_pct=82.0):
+    candles, meta = get_candles(pair, interval, limit=360)
+    closed = [c for c in candles if c.get("is_closed")] or candles[:-1]
     if len(closed) < 120:
         raise RuntimeError("Not enough historical candles for valid backtesting (need >= 120).")
 
-    tf_mins = VALID_TIMEFRAMES[interval] // 60
-    exp_mins = VALID_EXPIRIES[expiry]
-    step_candles = max(1, math.ceil(exp_mins / tf_mins))
+    exp_secs = VALID_EXPIRIES[expiry] * 60
 
-    split_idx = int(len(closed) * 0.65)  # 65% In-Sample, 35% Out-of-Sample
+    # Independent 1m price data for accurate expiry resolution (e.g. 5m chart + 1m expiry)
+    if interval == "1m":
+        eval_candles = closed
+    else:
+        try:
+            c1m, _ = get_candles(pair, "1m", limit=1000)
+            eval_candles = [c for c in c1m if c.get("is_closed")] or c1m[:-1]
+        except Exception:
+            eval_candles = []
+
+    def find_aligned_candle(target_ts):
+        best = None
+        best_diff = 999999
+        for ec in eval_candles:
+            ct = ec.get("close_time", ec["time"])
+            diff = abs(ct - target_ts)
+            if diff <= 65 and diff < best_diff:
+                best = ec
+                best_diff = diff
+        return best
+
+    n = len(closed)
+    idx1 = 60 + int((n - 60) * 0.50)  # 50% Training
+    idx2 = 60 + int((n - 60) * 0.75)  # 25% Validation, 25% Out-of-Sample Test
 
     def eval_range(start_i, end_i):
         total_bars = 0
-        wins = losses = ties = waits = 0
+        wins = losses = ties = waits = unverifiable = 0
         up_w = up_t = dn_w = dn_t = 0
         cur_loss_streak = max_loss_streak = 0
 
-        for i in range(start_i, end_i - step_candles):
+        for i in range(start_i, end_i):
             total_bars += 1
             hist_slice = closed[: i + 1]  # Strict chronological slice — NO future leakage
             res = evaluate_closed_candles(hist_slice, meta, expiry=expiry, mtf_trends=None, news_info=None)
@@ -893,11 +915,21 @@ def run_backtest(pair, interval, expiry, payout_pct=82.0):
             if sig == "WAIT":
                 waits += 1
                 continue
+
+            sig_close_ts = closed[i].get("close_time", closed[i]["time"])
             entry_p = closed[i]["close"]
-            exit_p = closed[i + step_candles]["close"]
+            target_ts = sig_close_ts + exp_secs
+
+            match = find_aligned_candle(target_ts)
+            if not match:
+                unverifiable += 1
+                continue
+
+            exit_p = match["close"]
             if exit_p == entry_p:
                 ties += 1
                 continue
+
             is_win = (sig == "UP" and exit_p > entry_p) or (sig == "DOWN" and exit_p < entry_p)
             if sig == "UP":
                 up_t += 1
@@ -918,21 +950,26 @@ def run_backtest(pair, interval, expiry, payout_pct=82.0):
 
         decided = wins + losses
         win_rate = round((wins / decided) * 100.0, 2) if decided > 0 else 0.0
+        uncertainty = "High (Small Sample < 30)" if decided < 30 else "Moderate" if decided < 100 else "Lower"
         return {
             "bars_tested": total_bars,
-            "total_signals": wins + losses + ties,
+            "total_signals": wins + losses + ties + unverifiable,
             "wins": wins,
             "losses": losses,
             "ties": ties,
+            "unverifiable": unverifiable,
+            "waits": waits,
             "wait_pct": round((waits / total_bars) * 100.0, 1) if total_bars > 0 else 0.0,
             "win_rate": win_rate,
             "up_accuracy": round((up_w / up_t) * 100.0, 1) if up_t > 0 else 0.0,
             "down_accuracy": round((dn_w / dn_t) * 100.0, 1) if dn_t > 0 else 0.0,
             "max_losing_streak": max_loss_streak,
+            "uncertainty": uncertainty,
         }
 
-    in_sample = eval_range(60, split_idx)
-    out_of_sample = eval_range(split_idx, len(closed))
+    train_res = eval_range(60, idx1)
+    val_res = eval_range(idx1, idx2)
+    oos_res = eval_range(idx2, n)
     break_even = round((1.0 / (1.0 + (payout_pct / 100.0))) * 100.0, 2)
 
     return {
@@ -942,10 +979,11 @@ def run_backtest(pair, interval, expiry, payout_pct=82.0):
         "source": meta["source"],
         "payout_assumption": payout_pct,
         "break_even_win_rate": break_even,
-        "in_sample": in_sample,
-        "out_of_sample": out_of_sample,
-        "note": "Historical simulation only (single-TF, excludes live news). Small sample sizes have high statistical uncertainty. Past performance does not guarantee future results.",
-    }
+        "train": train_res,
+        "validation": val_res,
+        "out_of_sample": oos_res,
+        "note": "Chronological Walk-Forward simulation (uses 1m resolution for expiry evaluation; excludes live news & broker spread). Past performance does not guarantee future results.",
+            }           
 
 
 # ==============================================================================
@@ -1208,6 +1246,27 @@ function renderHistory(list){
 
 document.getElementById("btBtn").addEventListener("click",async()=>{
   const out=document.getElementById("btOut");
+  out.textContent="Running 3-Fold Walk-Forward backtest (with 1m expiry resolution)...";
+  try{
+    const res=await fetch(`/api/backtest?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}&expiry=${encodeURIComponent(exp)}`);
+    const d=await res.json();
+    if(!res.ok) throw new Error(d.error||"Backtest failed");
+    const tr=d.train, va=d.validation, oos=d.out_of_sample;
+    out.innerHTML=`
+      <div class="grid-3" style="margin-bottom:6px;">
+        <div class="box"><span>Train (50%)</span><strong>${tr.win_rate}% (${tr.wins}W/${tr.losses}L)</strong></div>
+        <div class="box"><span>Validation (25%)</span><strong>${va.win_rate}% (${va.wins}W/${va.losses}L)</strong></div>
+        <div class="box"><span>Out-of-Sample (25%)</span><strong>${oos.win_rate}% (${oos.wins}W/${oos.losses}L)</strong></div>
+      </div>
+      <div class="grid-2" style="margin-bottom:6px;">
+        <div class="box"><span>Break-even (${d.payout_assumption}% Payout)</span><strong>${d.break_even_win_rate}%</strong></div>
+        <div class="box"><span>OOS UP / DOWN Accuracy</span><strong>${oos.up_accuracy}% / ${oos.down_accuracy}%</strong></div>
+        <div class="box"><span>OOS WAIT / Unverifiable</span><strong>${oos.wait_pct}% / ${oos.unverifiable}</strong></div>
+        <div class="box"><span>OOS Max Loss Streak / Uncertainty</span><strong>${oos.max_losing_streak} / ${oos.uncertainty}</strong></div>
+      </div>
+      <div style="color:#fde68a;font-size:0.72rem;">⚠️ ${d.note}</div>`;
+  }catch(e){ out.textContent="Error: "+e.message; }
+});
   out.textContent="Running chronological walk-forward backtest...";
   try{
     const res=await fetch(`/api/backtest?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}&expiry=${encodeURIComponent(exp)}`);
