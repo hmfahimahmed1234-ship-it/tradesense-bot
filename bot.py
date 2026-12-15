@@ -217,6 +217,7 @@ def calc_ema_series(values, period):
 
 
 def calc_rsi_series(closes, period=14):
+def calc_rsi_series(closes, period=14):
     if len(closes) <= period:
         return []
     gains, losses = [], []
@@ -226,11 +227,19 @@ def calc_rsi_series(closes, period=14):
         losses.append(max(-d, 0.0))
     avg_g = sum(gains[:period]) / period
     avg_l = sum(losses[:period]) / period
-    out = [100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + avg_g / avg_l)), 2)]
+
+    def _rsi_val(g, l):
+        if g == 0 and l == 0:
+            return 50.0
+        if l == 0:
+            return 100.0
+        return round(100.0 - (100.0 / (1.0 + g / l)), 2)
+
+    out = [_rsi_val(avg_g, avg_l)]
     for i in range(period, len(gains)):
         avg_g = (avg_g * (period - 1) + gains[i]) / period
         avg_l = (avg_l * (period - 1) + losses[i]) / period
-        out.append(100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + avg_g / avg_l)), 2))
+        out.append(_rsi_val(avg_g, avg_l))
     return out
 
 
@@ -408,8 +417,13 @@ def analyze_market_structure(candles):
 # NEWS FILTER (FOREX FACTORY WITH EXPLICIT WARNING ON FAILURE)
 # ==============================================================================
 def check_news_risk(pair, blackout_mins=15):
+def check_news_risk(pair, blackout_mins=15):
     now = time.time()
-    if now - NEWS_CACHE["ts"] > 1800 or not NEWS_CACHE["ok"]:
+    fail_cooldown = 300  # 5 min retry cooldown on failure
+    last_try = NEWS_CACHE.get("last_try", 0)
+
+    if (now - NEWS_CACHE["ts"] > 1800) and (now - last_try > fail_cooldown):
+        NEWS_CACHE["last_try"] = now
         try:
             NEWS_CACHE["data"] = fetch_json("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=6, retries=1)
             NEWS_CACHE["ts"] = now
@@ -420,8 +434,9 @@ def check_news_risk(pair, blackout_mins=15):
             NEWS_CACHE["error"] = "News feed unavailable — verify economic calendar manually."
 
     if not NEWS_CACHE["ok"]:
-        return {"blocked": False, "warning": NEWS_CACHE["error"], "event": None}
+        return {"blocked": False, "warning": NEWS_CACHE["error"], "event": None, "stale": True}
 
+    is_news_stale = (now - NEWS_CACHE["ts"]) > 7200
     currencies = [c for c in ("USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF") if c in pair]
     if "USDT" in pair or "GC=F" in pair or "Gold" in pair:
         if "USD" not in currencies:
@@ -432,18 +447,24 @@ def check_news_risk(pair, blackout_mins=15):
     for ev in NEWS_CACHE["data"]:
         if ev.get("impact") == "High" and ev.get("country") in currencies:
             try:
-                ev_dt = datetime.fromisoformat(ev["date"]).astimezone(timezone.utc)
-                diff = (ev_dt - now_dt).total_seconds()
-                if abs(diff) <= sec_window:
+                raw_date = str(ev.get("date", "")).replace("Z", "+00:00")
+                ev_dt = datetime.fromisoformat(raw_date)
+                if ev_dt.tzinfo is None:
+                    ev_dt = ev_dt.replace(tzinfo=timezone.utc)
+                else:
+                    ev_dt = ev_dt.astimezone(timezone.utc)
+                if abs((ev_dt - now_dt).total_seconds()) <= sec_window:
                     return {
                         "blocked": True,
                         "warning": f"High Impact News ({ev.get('country')}): {ev.get('title')} at {ev_dt.strftime('%H:%M UTC')}",
                         "event": ev.get("title"),
+                        "stale": is_news_stale,
                     }
             except Exception:
                 continue
-    return {"blocked": False, "warning": None, "event": None}
 
+    warn = "News cache is older than 2 hours." if is_news_stale else None
+    return {"blocked": False, "warning": warn, "event": None, "stale": is_news_stale}
 
 # ==============================================================================
 # CORE ANALYSIS ENGINE (CLOSED-CANDLE ONLY, MULTI-SCORE, NO FAKE WIN PROBABILITY)
@@ -566,10 +587,10 @@ def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, 
         elif up_wick >= body * 2.0 and lo_wick <= body * 0.6:
             pa_pts -= 12
             reasons.append("Bearish Pin Bar / Shooting Star")
-        elif last["close"] > last["open"] and prev["close"] < prev["open"] and body > prev_body:
+        elif last["close"] > last["open"] and prev["close"] < prev["open"] and last["open"] <= prev["close"] and last["close"] >= prev["open"] and body > prev_body:
             pa_pts += 10
             reasons.append("Bullish Engulfing")
-        elif last["close"] < last["open"] and prev["close"] > prev["open"] and body > prev_body:
+        elif last["close"] < last["open"] and prev["close"] > prev["open"] and last["open"] >= prev["close"] and last["close"] <= prev["open"] and body > prev_body:
             pa_pts -= 10
             reasons.append("Bearish Engulfing")
 
@@ -660,17 +681,25 @@ def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, 
                 mtf_score, mtf_agreement = 20, "MTF Conflict (Higher TFs Bullish)"
                 blockers.append("Multi-Timeframe Conflict")
 
-    # 6. Data Quality & Volume Score
+    # 6. Data Quality & Volume Score (Affects Signal Eligibility)
     dq_score = 90 if meta.get("has_real_volume") else 70
     if not meta.get("has_real_volume"):
         warnings.append("Real volume unavailable for this asset (VWAP/Volume disabled).")
+    if meta.get("is_delayed"):
+        dq_score -= 10
+    if meta.get("is_stale"):
+        dq_score = min(dq_score, 30)
+        blockers.append(f"Stale Market Data ({meta.get('data_age_sec', 0)}s old) — Signal Blocked")
 
     if news_info:
         if news_info.get("blocked"):
             blockers.append(news_info["warning"])
         elif news_info.get("warning"):
             warnings.append(news_info["warning"])
-            dq_score = max(40, dq_score - 15)
+            dq_score = max(35, dq_score - 15)
+
+    if dq_score < 50 and not any("Stale" in b for b in blockers):
+        blockers.append(f"Low Data Quality ({dq_score}/100) — Signal Blocked")
 
     # Expiry-specific threshold (5m requires stronger MTF/Trend; 1m requires sharper momentum)
     min_tech_threshold = 72 if expiry in ("1m", "2m") else 75
