@@ -550,6 +550,66 @@ def check_trader_market_filters(closed_candles, meta):
         tr_blockers.append(f"Round Number SNR ({round(nearest_rn, 4)}) — Blocked")
 
     return tr_blockers
+def analyze_candle_strength_and_momentum(closed_candles, smc):
+    pts = 0
+    tr_reasons = []
+    tr_blockers = []
+    if len(closed_candles) < 4:
+        return pts, tr_reasons, tr_blockers
+
+    last = closed_candles[-1]
+    rng = last["high"] - last["low"]
+    body = abs(last["close"] - last["open"])
+
+    # 1. Candle Strength Grading (80%+ Marubozu, 66%+ Strong)
+    if rng > 0:
+        ratio = body / rng
+        if ratio >= 0.80:
+            if last["close"] > last["open"]:
+                pts += 8
+                tr_reasons.append("Super Strong Bullish Marubozu (80%+)")
+            elif last["close"] < last["open"]:
+                pts -= 8
+                tr_reasons.append("Super Strong Bearish Marubozu (80%+)")
+        elif ratio >= 0.66:
+            if last["close"] > last["open"]:
+                pts += 5
+                tr_reasons.append("Strong Bullish Candle (66%+)")
+            elif last["close"] < last["open"]:
+                pts -= 5
+                tr_reasons.append("Strong Bearish Candle (66%+)")
+
+    # 2. Growing vs Losing Momentum (Last 3 same-color candles)
+    c1, c2, c3 = closed_candles[-3], closed_candles[-2], closed_candles[-1]
+    b1 = abs(c1["close"] - c1["open"])
+    b2 = abs(c2["close"] - c2["open"])
+    b3 = abs(c3["close"] - c3["open"])
+
+    if c1["close"] > c1["open"] and c2["close"] > c2["open"] and c3["close"] > c3["open"]:
+        if b1 < b2 < b3:
+            pts += 8
+            tr_reasons.append("Growing Bullish Momentum")
+        elif b1 > b2 > b3:
+            tr_blockers.append("Losing Bullish Momentum — Blocked")
+    elif c1["close"] < c1["open"] and c2["close"] < c2["open"] and c3["close"] < c3["open"]:
+        if b1 < b2 < b3:
+            pts -= 8
+            tr_reasons.append("Growing Bearish Momentum")
+        elif b1 > b2 > b3:
+            tr_blockers.append("Losing Bearish Momentum — Blocked")
+
+    # 3. Real Breakout Validation (At least 30% body outside S/R level)
+    if body > 0:
+        res_lvl = smc.get("resistance", 0)
+        sup_lvl = smc.get("support", 0)
+        if last["close"] > res_lvl and last["open"] < res_lvl:
+            if (last["close"] - res_lvl) / body < 0.30:
+                tr_blockers.append("Weak Breakout (<30% Body Above Resistance)")
+        elif last["close"] < sup_lvl and last["open"] > sup_lvl:
+            if (sup_lvl - last["close"]) / body < 0.30:
+                tr_blockers.append("Weak Breakdown (<30% Body Below Support)")
+
+    return pts, tr_reasons, tr_blockers
 def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, news_info=None):
     if len(closed_candles) < 55:
         return {
@@ -679,6 +739,11 @@ def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, 
         pa_pts += 5
     elif smc["fvg"] == "BEARISH_FVG":
         pa_pts -= 5
+    # Trader Experience (Step B: Candle Strength, Momentum & 30%+ Breakout)
+    tr_pts, tr_reasons, tr_b_blocks = analyze_candle_strength_and_momentum(closed_candles, smc)
+    pa_pts += tr_pts
+    reasons.extend(tr_reasons)
+    blockers.extend(tr_b_blocks)
     pa_pts = max(-25, min(25, pa_pts))
 
     # 4. Volatility & Market Condition Score (0 to 100)
