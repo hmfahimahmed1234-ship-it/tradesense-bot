@@ -610,6 +610,52 @@ def analyze_candle_strength_and_momentum(closed_candles, smc):
                 tr_blockers.append("Weak Breakdown (<30% Body Below Support)")
 
     return pts, tr_reasons, tr_blockers
+def analyze_advanced_patterns(closed_candles):
+    pts = 0
+    pat_reasons = []
+    if len(closed_candles) < 3:
+        return pts, pat_reasons
+
+    c1, c2, c3 = closed_candles[-3], closed_candles[-2], closed_candles[-1]
+    b1 = abs(c1["close"] - c1["open"])
+    b2 = abs(c2["close"] - c2["open"])
+    b3 = abs(c3["close"] - c3["open"])
+
+    # 1. Outside Bar (50% Level Rule — stronger than standard Engulfing)
+    if c3["close"] > c3["open"] and c2["close"] < c2["open"] and b3 > b2:
+        c3_mid = (c3["open"] + c3["close"]) / 2.0
+        if c3["open"] <= c2["close"] and c3["close"] >= c2["open"] and c2["open"] <= c3_mid:
+            pts += 6
+            pat_reasons.append("Bullish Outside Bar (50% Rule)")
+    elif c3["close"] < c3["open"] and c2["close"] > c2["open"] and b3 > b2:
+        c3_mid = (c3["open"] + c3["close"]) / 2.0
+        if c3["open"] >= c2["close"] and c3["close"] <= c2["open"] and c2["open"] >= c3_mid:
+            pts -= 6
+            pat_reasons.append("Bearish Outside Bar (50% Rule)")
+
+    # 2. Valid Morning Star (Red -> Small Green -> Green breaking c1 upper body)
+    if (
+        c1["close"] < c1["open"]
+        and c2["close"] > c2["open"]
+        and c3["close"] > c3["open"]
+        and b2 < b1 * 0.5
+        and c3["close"] > c1["open"]
+    ):
+        pts += 12
+        pat_reasons.append("Valid Morning Star ▲")
+
+    # 3. Valid Evening Star (Green -> Small Red -> Red breaking c1 lower body)
+    elif (
+        c1["close"] > c1["open"]
+        and c2["close"] < c2["open"]
+        and c3["close"] < c3["open"]
+        and b2 < b1 * 0.5
+        and c3["close"] < c1["open"]
+    ):
+        pts -= 12
+        pat_reasons.append("Valid Evening Star ▼")
+
+    return pts, pat_reasons
 def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, news_info=None):
     if len(closed_candles) < 55:
         return {
@@ -744,6 +790,10 @@ def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, 
     pa_pts += tr_pts
     reasons.extend(tr_reasons)
     blockers.extend(tr_b_blocks)
+    # Trader Experience (Step C: Outside Bar & Valid Morning/Evening Star)
+    adv_pts, adv_reasons = analyze_advanced_patterns(closed_candles)
+    pa_pts += adv_pts
+    reasons.extend(adv_reasons)
     pa_pts = max(-25, min(25, pa_pts))
 
     # 4. Volatility & Market Condition Score (0 to 100)
