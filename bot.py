@@ -1427,23 +1427,6 @@ document.getElementById("btBtn").addEventListener("click",async()=>{
   }catch(e){ out.textContent="Error: "+e.message; }
 });
 
-  out.textContent="Running chronological walk-forward backtest...";
-  try{
-    const res=await fetch(`/api/backtest?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}&expiry=${encodeURIComponent(exp)}`);
-    const d=await res.json();
-    if(!res.ok) throw new Error(d.error||"Backtest failed");
-    const oos=d.out_of_sample, ins=d.in_sample;
-    out.innerHTML=`
-      <div class="grid-2" style="margin-bottom:6px;">
-        <div class="box"><span>Out-of-Sample Win Rate (${oos.total_signals} sigs)</span><strong>${oos.win_rate}% (Break-even: ${d.break_even_win_rate}%)</strong></div>
-        <div class="box"><span>In-Sample Win Rate (${ins.total_signals} sigs)</span><strong>${ins.win_rate}%</strong></div>
-        <div class="box"><span>OOS UP / DOWN Accuracy</span><strong>${oos.up_accuracy}% / ${oos.down_accuracy}%</strong></div>
-        <div class="box"><span>OOS WAIT % / Max Loss Streak</span><strong>${oos.wait_pct}% / ${oos.max_losing_streak}</strong></div>
-      </div>
-      <div style="color:#fde68a;font-size:0.72rem;">⚠️ ${d.note}</div>`;
-  }catch(e){ out.textContent="Error: "+e.message; }
-});
-
 document.getElementById("sndBtn").addEventListener("click",()=>{
   soundOn=!soundOn;
   const b=document.getElementById("sndBtn");
