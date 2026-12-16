@@ -1426,6 +1426,7 @@ document.getElementById("btBtn").addEventListener("click",async()=>{
       <div style="color:#fde68a;font-size:0.72rem;">⚠️ ${d.note}</div>`;
   }catch(e){ out.textContent="Error: "+e.message; }
 });
+
   out.textContent="Running chronological walk-forward backtest...";
   try{
     const res=await fetch(`/api/backtest?pair=${encodeURIComponent(pair)}&interval=${encodeURIComponent(tf)}&expiry=${encodeURIComponent(exp)}`);
