@@ -506,7 +506,50 @@ def get_tf_trend_direction(candles):
         return "DOWN"
     return "NEUTRAL"
 
+def check_trader_market_filters(closed_candles, meta):
+    tr_blockers = []
+    if len(closed_candles) < 12:
+        return tr_blockers
 
+    last = closed_candles[-1]
+    price = last["close"]
+
+    # 1. Good vs Bad Market: Count Doji / Weak candles in last 10
+    bad_cnt = 0
+    for c in closed_candles[-10:]:
+        rng = c["high"] - c["low"]
+        bdy = abs(c["close"] - c["open"])
+        if rng == 0 or (bdy / rng) <= 0.25:
+            bad_cnt += 1
+    if bad_cnt >= 3:
+        tr_blockers.append(f"Bad Market ({bad_cnt}/10 Doji/Weak Candles)")
+
+    # 2. Abnormal Candle Trap (3x+ average body of previous 10 candles)
+    prev10 = closed_candles[-11:-1]
+    avg_body = sum(abs(c["close"] - c["open"]) for c in prev10) / len(prev10)
+    curr_body = abs(last["close"] - last["open"])
+    if avg_body > 0 and curr_body >= avg_body * 3.0:
+        tr_blockers.append(f"Abnormal Candle Trap ({round(curr_body / avg_body, 1)}x Avg Body)")
+
+    # 3. Round Number SNR Filter
+    atype = meta.get("asset_type", "")
+    if atype == "Forex":
+        step, tol = (0.5, 0.015) if price >= 50 else (0.005, 0.0002)
+    elif atype == "Futures":
+        step, tol = 10.0, 0.5
+    else:
+        if price >= 1000:
+            step, tol = 100.0, price * 0.0004
+        elif price >= 10:
+            step, tol = 1.0, price * 0.0005
+        else:
+            step, tol = 0.05, price * 0.0008
+
+    nearest_rn = round(price / step) * step
+    if abs(price - nearest_rn) <= tol:
+        tr_blockers.append(f"Round Number SNR ({round(nearest_rn, 4)}) — Blocked")
+
+    return tr_blockers
 def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, news_info=None):
     if len(closed_candles) < 55:
         return {
@@ -680,6 +723,8 @@ def evaluate_closed_candles(closed_candles, meta, expiry="1m", mtf_trends=None, 
             blockers.append("Price Too Close to Resistance (No Breakout)")
         elif net_raw < 0 and pos <= 0.10 and smc["bos"] != "BEARISH_BOS":
             blockers.append("Price Too Close to Support (No Breakout)")
+               # Trader Experience Filters (Step A: Bad Market, Abnormal Trap, Round Number)
+        blockers.extend(check_trader_market_filters(closed_candles, meta))
 
     # 5. Multi-Timeframe (MTF) Score
     mtf_score = 50
